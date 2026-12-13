@@ -1,0 +1,72 @@
+name: Publish
+
+# Trusted publishing (OIDC): no API token is stored anywhere. PyPI and TestPyPI
+# trust this workflow (owner iplweb, repo dspace-cli, workflow publish.yml,
+# environment "pypi" or "testpypi").
+#
+# - Pushing a version tag (v*) publishes to PyPI.
+# - Running the workflow by hand publishes an existing tag to TestPyPI
+#   (default, for a dry run) or to PyPI.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to publish, e.g. v0.1.0"
+        required: true
+      target:
+        description: "Where to publish"
+        type: choice
+        options: [testpypi, pypi]
+        default: testpypi
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - name: Check that the tag matches __version__
+        env:
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          VERSION=$(grep -m1 '^__version__' src/dspace_cli/__init__.py | cut -d'"' -f2)
+          test "v$VERSION" = "$TAG" || { echo "::error::tag $TAG != version $VERSION"; exit 1; }
+      - name: Run tests
+        run: uv run --isolated pytest -q -p no:cacheprovider
+      - name: Build sdist and wheel
+        run: uv build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist/
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: ${{ github.event.inputs.target || 'pypi' }}
+      url: ${{ (github.event.inputs.target || 'pypi') == 'testpypi' && 'https://test.pypi.org/project/dspace-cli/' || 'https://pypi.org/project/dspace-cli/' }}
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist/
+      - name: Publish to TestPyPI
+        if: ${{ github.event.inputs.target == 'testpypi' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          repository-url: https://test.pypi.org/legacy/
+      - name: Publish to PyPI
+        if: ${{ github.event.inputs.target != 'testpypi' }}
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3

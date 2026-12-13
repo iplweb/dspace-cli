@@ -1,0 +1,260 @@
+# dspace-cli
+
+[![tests](https://github.com/iplweb/dspace-cli/actions/workflows/tests.yml/badge.svg)](https://github.com/iplweb/dspace-cli/actions/workflows/tests.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
+
+A command line client for the REST API of [DSpace](https://dspace.org) 7, 8, 9
+and 10. Work with a remote repository from a terminal, the way `gh` works with
+GitHub: log in once, then run commands.
+
+- profiles for several repositories (`--profile apoz`),
+- login with your DSpace e-mail and password; the password comes from a
+  password manager command (`rbw`, `pass`, `op`…) or a prompt, and is never
+  stored; the session token is renewed while in use,
+- the community/collection tree, item search, an item's metadata and files,
+- **import of publications** (metadata + PDF) from a JSON file as ordinary
+  submissions: into the fields of the collection's own submission form, with
+  the file uploaded, then deposited into the review workflow (or left in your
+  workspace). Dry run, an import log, safe to re-run.
+
+Every write goes through the same REST calls the DSpace web UI makes for a
+new submission, with your account's permissions: nothing an editor would not
+see in the review queue.
+
+> Unofficial. Not affiliated with LYRASIS or the DSpace project.
+
+## Installation
+
+```bash
+uv tool install dspace-cli          # once released on PyPI
+# the development version:
+uv tool install --force git+https://github.com/iplweb/dspace-cli@main
+```
+
+Python 3.11+.
+
+## Quick start
+
+```bash
+dspace-cli config repo https://repozytorium-apoz.iplweb.pl --profile apoz
+dspace-cli auth login --email jan@example.org --password-command 'rbw get "APOZ DSpace"'
+dspace-cli collections
+dspace-cli import records.json --files-dir pdf/ --dry-run
+dspace-cli import records.json --files-dir pdf/
+```
+
+## Commands
+
+`dspace-cli <command> --help` shows the options and examples of each command.
+Read commands take `--json`. Every command takes `-p/--profile NAME` (also
+before the command, or as `DSPACE_CLI_PROFILE`).
+
+| Command | |
+|---|---|
+| `config repo URL [--profile P] [--email E]` | set a profile's repository (the REST API is found by itself: `URL/server/api`, or give the REST root) |
+| `config list`, `config use P`, `config remove P` | list profiles, choose the default one, remove one |
+| `auth login [--email E] [--password-command CMD]` | log in; the token is stored, the password is not |
+| `auth status`, `auth logout` | who you are (checked with DSpace); end the session |
+| `collections [--submittable]` | the community/collection tree with handles and UUIDs; `--submittable`: only collections you may submit to |
+| `items search [QUERY] [--scope H] [-n N] [--page P] [--sort F,DESC]` | discovery search (Solr syntax) |
+| `item show HANDLE\|UUID\|URL` | metadata, bundles and files (`items show` is the same) |
+| `import RECORDS [--files-dir D] [--collection H] [--dry-run] [--deposit\|--workspace] [--log F] [--force-metadata]` | import records as submissions |
+
+Examples:
+
+```bash
+dspace-cli collections --json | jq -r '.. | objects | select(.type=="collection") | .handle'
+dspace-cli items search 'dc.contributor.author:Kowalski*' --scope 123456789/7
+dspace-cli item show 123456789/42 --json
+dspace-cli --profile local auth status
+```
+
+Exit codes: `0` success, `1` error (also: some records of an import failed),
+`2` bad usage or input, `3` not logged in / session expired / access denied,
+`4` not found, `130` interrupted.
+
+## Configuration and login
+
+Files are in `~/.config/dspace-cli/` (`$XDG_CONFIG_HOME/dspace-cli`;
+`$DSPACE_CLI_CONFIG_DIR` overrides it):
+
+- `config.toml`: profiles (repository URL, REST URL, e-mail, password
+  command) and the default profile. No secrets:
+
+  ```toml
+  default = "apoz"
+
+  [profiles.apoz]
+  url = "https://repozytorium-apoz.iplweb.pl"
+  rest = "https://repozytorium-apoz.iplweb.pl/server/api"
+  email = "jan@example.org"
+  password_command = 'rbw get "APOZ DSpace"'
+  ```
+
+- `tokens/<profile>.json` (mode 600, directory 700): the DSpace JWT and its
+  expiry.
+
+The password is read from the first line of `--password-command`'s output
+(run by your shell) or asked for at a prompt; it is never accepted as a
+command line argument and never written to disk.
+
+DSpace tokens are short-lived (30 minutes by default). `dspace-cli` renews a
+token that is about to expire while you use it. When it has expired:
+
+- with a password command in the profile, `dspace-cli` logs in again by
+  itself (long imports keep going);
+- without one, commands that need a login stop with
+  `Error: the DSpace session has expired` and the hint `dspace-cli auth login`.
+
+Read commands work anonymously too (you see what an anonymous visitor sees).
+
+## Import
+
+```bash
+dspace-cli import records.json --files-dir pdf/ --dry-run   # check, write nothing
+dspace-cli import records.json --files-dir pdf/             # deposit for review
+dspace-cli import records.json --files-dir pdf/ --workspace # leave as drafts
+```
+
+The dry run needs a login too: DSpace shows submission forms only to
+logged-in users.
+
+### Record format
+
+The input is a JSON array of records (or `{"records": [...]}`, or JSON
+Lines). A record is an object with Dublin Core keys, as written by
+`tei-tools read`:
+
+```json
+[
+  {
+    "id": "kowalski-2024",
+    "collection": "123456789/7",
+    "file": "kowalski-2024.pdf",
+    "dc.title": "Fire safety of timber buildings",
+    "dc.contributor.author": ["Kowalski, Jan", "Nowak, Anna"],
+    "dc.date.issued": "2024-05",
+    "dc.identifier.doi": "10.1234/abcd.5678",
+    "dc.identifier.isbn": "978-83-00000-00-0",
+    "dc.publisher": "Akademia Pożarnicza",
+    "dc.language.iso": "en",
+    "dc.description.abstract": {"value": "The paper …", "language": "en"},
+    "dc.subject": ["fire safety", "timber"],
+    "dc.rights": "CC BY 4.0",
+    "dc.rights.uri": "https://creativecommons.org/licenses/by/4.0/"
+  }
+]
+```
+
+- **Metadata**: every key with a dot is a metadata field
+  (`schema.element[.qualifier]`; a trailing `[]`, as in
+  `dc.contributor.author[]`, is ignored). A value is a string (numbers are
+  taken as text), an object `{"value": "…", "language": "en"}`, or a list of
+  these. Empty values are dropped. Fields may also be given in a nested
+  `"metadata": {…}` object.
+- `file`: the file to upload, relative to `--files-dir` (default: the
+  directory of the records file), or a list of files. Optional if the
+  collection does not require a file.
+- `collection`: handle, UUID or URL of the target collection; records without
+  one go to `--collection`.
+- `id`: optional, your own identifier, shown in messages and the log.
+- Other keys without a dot are ignored with a warning.
+
+Write names as the form expects them (`Surname, Given names`), dates as
+`YYYY`, `YYYY-MM` or `YYYY-MM-DD`.
+
+### What happens
+
+For each record, in order:
+
+1. **Checks** (all of them also in `--dry-run`): the file exists; the
+   collection exists and you may submit to it; the collection's submission
+   definition and forms are read from the REST API
+   (`config/submissiondefinitions/search/findByCollection`,
+   `config/submissionforms/<form>`); every field is in one of the form's
+   sections; dates are dates; values of closed lists (drop-downs such as
+   `dc.language.iso`) are allowed values — `en` matches `en_US`, a label
+   matches its value, case is ignored; a field that takes one value has one;
+   the form's required fields are there; the form has an upload step if
+   there is a file. Fields shown only for some types (type-bind) give a
+   warning. A record with an error is not written.
+2. `POST /api/submission/workspaceitems?owningCollection=<uuid>` — a new
+   submission (workspace item) in the collection.
+3. One `PATCH` of the workspace item with `add /sections/<section>/<field>`
+   for each field, into the section of the form that has the field.
+4. The file: `POST /api/submission/workspaceitems/<id>` (multipart `file`).
+5. With `--force-metadata`: fields that no form section has are written into
+   the item's metadata (`PATCH /api/core/items/<uuid>`), while the item is
+   still your workspace item. Without it such fields are an error, listed by
+   name.
+6. `--deposit` (default): the collection's deposit licence is accepted for
+   you (`add /sections/license/granted`, the UI's checkbox), and
+   `POST /api/workflow/workflowitems` with the workspace item hands the
+   submission to the collection's reviewers. A collection without a review
+   workflow archives it at once. If DSpace still reports a problem (a
+   required field, a missing file), nothing is deposited and the error says
+   which workspace item to fix.
+   `--workspace`: the submission stays in your MyDSpace workspace, to be
+   checked and deposited in the web UI (its link is printed).
+
+### Import log and re-runs
+
+Each step that matters is appended to the log (JSON Lines, default
+`records.import-log.jsonl` next to the records file; `--log` to choose):
+
+```json
+{"time": "2026-12-13T15:02:11+00:00", "key": "9f2c…", "status": "deposited", "record": 1, "id": "kowalski-2024", "title": "Fire safety of timber buildings", "files": ["kowalski-2024.pdf"], "sha256": "9f2c…", "collection": "c197ca47-…", "item": "5d0e…", "workflow_item": 1234, "license_granted": true}
+```
+
+`key` is the sha256 of the record's (first) file, or of its metadata if it
+has none. `status`: `created` (the workspace item exists), `deposited`,
+`archived`, `workspace`, `failed` (with `error`), `invalid` (with `errors`).
+Running the same import again:
+
+- skips records whose last status is `deposited`, `archived` or `workspace`
+  (renamed files are recognised by their content);
+- continues a record that stopped half-way (`created`, `failed`) in the same
+  workspace item — metadata is written again, a file already uploaded (same
+  MD5) is not uploaded twice; if the submission was deposited in the UI in the
+  meantime, the record is marked done;
+- tries `invalid` records again.
+
+`--dry-run` reads the log (to show what would be skipped) but writes nothing,
+neither to DSpace nor to the log.
+
+## Why not dspace-rest-client
+
+[`dspace-rest-client`](https://pypi.org/project/dspace-rest-client/) (0.1.20)
+is a general library for scripts run by repository administrators. For this
+tool it misses most of what the import needs: no creation of workspace items
+in a collection, no PATCH of submission sections, no upload into a
+submission (`create_bitstream` targets a bundle of an existing item), no
+reading of submission forms; tokens are not persisted and their expiry is not
+tracked; the password comes from the constructor or environment variables;
+errors are logged and `None` is returned instead of exceptions; `api_patch`
+sends one operation per request. It also pins `requests~=2.32.5` and pulls in
+`pysolr` and `smart_open[all]`. Of the needed calls it covers only the
+login/XSRF handling and `start_workflow`, so `dspace-cli` uses
+[httpx](https://www.python-httpx.org/) directly; the REST calls follow
+dspace-angular 10 (and iplweb's
+[dspace-mcp](https://github.com/iplweb/dspace-mcp)).
+
+## Development
+
+```bash
+uv run pytest
+uvx ruff check . && uvx ruff format --check .
+```
+
+The tests run the REST flow against an in-memory fake of the DSpace API
+(`tests/fake_dspace.py`, through [respx](https://lundberg.github.io/respx/)),
+which checks the XSRF header/cookie and bearer token on each request.
+
+`tests/test_live.py` runs against a real DSpace **on localhost only** when
+`DSPACE_CLI_LIVE_URL`, `DSPACE_CLI_LIVE_EMAIL`, `DSPACE_CLI_LIVE_PASSWORD`
+and `DSPACE_CLI_LIVE_COLLECTION` are set; it writes (a workspace item) only
+with `DSPACE_CLI_LIVE_WRITE=1`.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
