@@ -18,10 +18,19 @@ from rich.table import Table
 from rich.tree import Tree
 
 from . import __version__
-from .client import DSpaceClient, discover_rest
+from .client import DSpaceClient, discover_rest, parse_object_id
 from .config import Config, Profile, StoredToken
-from .errors import AuthRequired, ConfigError, DSpaceCliError, NotFound, UsageError
-from .importer import Importer, ImportLog
+from .errors import (
+    AuthRequired,
+    ConfigError,
+    DSpaceCliError,
+    DSpaceError,
+    NotFound,
+    UsageError,
+)
+from .forms import FieldSpec, load_form_spec, vocabulary_entries
+from .importer import ALWAYS, NO, PROTECTED, YES, Importer, ImportLog, LicenseRequest
+from .licenses import LicenseStore, fetch_license
 from .records import load_records
 
 CONTEXT = {"help_option_names": ["-h", "--help"], "max_content_width": 100}
@@ -168,6 +177,23 @@ def run_password_command(command: str) -> str:
     return lines[0]
 
 
+def stdin_is_tty() -> bool:
+    """Whether there is a terminal to ask questions on (tests replace this)."""
+    return sys.stdin.isatty()
+
+
+def resolve_collection(client: DSpaceClient, ref: str) -> dict[str, Any]:
+    """The collection object given as a handle, UUID or URL."""
+    uuid = client.resolve(ref)
+    try:
+        coll = client.get(f"core/collections/{uuid}") or {}
+    except NotFound:
+        raise NotFound(f"no collection {ref}", 404) from None
+    if coll.get("type") not in (None, "collection"):
+        raise UsageError(f"{ref} is a {coll.get('type')}, not a collection")
+    return coll
+
+
 def first(md: dict[str, Any], name: str) -> str | None:
     vals = md.get(name) or []
     return vals[0].get("value") if vals else None
@@ -255,6 +281,7 @@ def config_repo(app: App, url: str, email: str | None) -> None:
     cfg.save()
     if old and old.rest != rest:
         StoredToken.delete(name)
+        LicenseStore().forget(name)  # acceptances were for the other repository
     err.print(
         f"Profile [bold]{escape(name)}[/]: {escape(ui)} "
         f"(REST {escape(rest)}, {escape(str(info.get('dspaceVersion', 'DSpace')))})"
@@ -330,6 +357,7 @@ def config_remove(app: App, name: str) -> None:
         cfg.default = next(iter(sorted(cfg.profiles)), None)
     cfg.save()
     StoredToken.delete(name)
+    LicenseStore().forget(name)
     err.print(f"Removed profile {escape(name)}.")
 
 
@@ -789,8 +817,15 @@ LEVEL_STYLE = {"ok": "green", "warn": "yellow", "error": "red", "info": "dim"}
     "--deposit/--workspace",
     default=True,
     show_default=True,
-    help="Deposit into the review workflow (accepting the collection's deposit "
-    "licence for you), or leave the submissions in your workspace.",
+    help="Deposit into the review workflow, or leave the submissions in your "
+    "workspace.",
+)
+@click.option(
+    "--accept-license",
+    is_flag=True,
+    help="Accept the deposit licence of every collection without asking. "
+    "Without it, the licence of each collection is shown and you are asked "
+    "(once per collection; 'always' remembers it until the text changes).",
 )
 @click.option(
     "--log",
@@ -817,6 +852,7 @@ def import_(
     deposit: bool,
     log_path: Path | None,
     force_metadata: bool,
+    accept_license: bool,
 ) -> None:
     """Import publications (metadata + file) as submissions.
 
@@ -825,11 +861,17 @@ def import_(
     sections of the collection's form, the file uploaded, then deposit (or
     leave in the workspace). Records done before (by the log) are skipped.
 
+    Before anything is written you are shown the deposit licence of each
+    collection and asked to accept it: [y]es (this run), [n]o (its records are
+    not written) or [a]lways (remembered until the licence text changes; see
+    `dspace-cli license`). Without a terminal, give --accept-license.
+
     \b
     Examples:
       dspace-cli import records.json --files-dir pdf/ --dry-run
       dspace-cli import records.json --files-dir pdf/ --collection 123456789/7
       dspace-cli import records.json --files-dir pdf/ --workspace --log run1.jsonl
+      dspace-cli import records.json --files-dir pdf/ --accept-license
     """
     recs = load_records(records)
     if not recs:
@@ -868,6 +910,10 @@ def import_(
             log=None if dry_run else log,
             ui_url=profile.url,
             report=report,
+            accept_license=accept_license,
+            ask_license=ask_license if stdin_is_tty() else None,
+            licenses=LicenseStore(),
+            profile=profile.name,
         )
         if dry_run:
             importer.log = _ReadOnlyLog(log)
@@ -878,12 +924,355 @@ def import_(
         ctx.exit(1)
 
 
+ANSWERS = {"y": YES, "yes": YES, "n": NO, "no": NO, "a": ALWAYS, "always": ALWAYS}
+
+
+def ask_license(req: LicenseRequest) -> str:
+    """Show a collection's deposit licence and ask: yes, no or always."""
+    where = req.handle or req.collection_uuid
+    name = f"{req.collection_name or 'collection'} ({where})"
+    n = req.records
+    err.print()
+    if req.changed:
+        err.print(
+            f"[bold yellow]The deposit licence of {escape(name)} has changed[/] "
+            "since you accepted it with 'always'. Please read it again."
+        )
+    else:
+        err.print(f"[bold]Deposit licence of {escape(name)}[/]")
+    text = req.license.text.strip() or "(DSpace gives no licence text for it.)"
+    kind = "collection's own licence" if req.license.custom else "repository default"
+    # Plain text, never cropped: the whole licence must be readable.
+    err.rule(kind, align="left")
+    err.print(escape(text))
+    err.rule()
+    err.print(
+        f"Accepting it grants it for the {n} record{'s' if n != 1 else ''} of "
+        "this collection in this import (the licence step of the submission)."
+    )
+    while True:
+        answer = click.prompt(
+            "Accept? [y]es / [n]o / [a]lways",
+            default="",
+            show_default=False,
+            prompt_suffix=" ",
+            err=True,
+        )
+        choice = ANSWERS.get(answer.strip().lower())
+        if choice:
+            return choice
+        err.print("Please answer y (yes), n (no) or a (always).")
+
+
 class _ReadOnlyLog(ImportLog):
     """The log as read, for a dry run: shows what would be skipped, writes nothing."""
 
     def __init__(self, log: ImportLog):
         self.path = None
         self.state = dict(log.state)
+
+
+# --- license ----------------------------------------------------------------
+
+
+@cli.group("license", context_settings=CONTEXT)
+def license_() -> None:
+    """Deposit licences and the acceptances remembered with 'always'.
+
+    Stored in ~/.config/dspace-cli/licenses.json (mode 600), per profile and
+    collection, with the sha256 of the licence text: a changed text is asked
+    about again.
+    """
+
+
+def _acceptance_rows(app: App, check: bool) -> list[dict[str, Any]]:
+    stored = LicenseStore().all(app.selected)
+    rows = []
+    client = app.client() if check and stored else None
+    try:
+        for uuid, acc in sorted(
+            stored.items(), key=lambda kv: (kv[1].collection or "", kv[0])
+        ):
+            row: dict[str, Any] = {
+                "collection_uuid": uuid,
+                "collection": acc.collection,
+                "handle": acc.handle,
+                "accepted": acc.accepted,
+                "sha256": acc.sha256,
+                "status": "not checked",
+            }
+            if client is not None:
+                try:
+                    current = fetch_license(client, uuid)
+                except DSpaceError as exc:
+                    row["status"] = f"not readable: {exc}"
+                else:
+                    row["status"] = (
+                        "valid" if current.sha256 == acc.sha256 else "changed"
+                    )
+            rows.append(row)
+    finally:
+        if client is not None:
+            client.close()
+    return rows
+
+
+@license_.command("list")
+@click.option(
+    "--no-check",
+    is_flag=True,
+    help="Do not ask DSpace whether the licence texts are still the same.",
+)
+@json_option
+@profile_option
+@pass_app
+def license_list(app: App, no_check: bool, as_json: bool) -> None:
+    """List the licences accepted with 'always' for this profile.
+
+    STATUS is "valid" while the collection's licence text is the one accepted,
+    "changed" when it differs (the next import asks again).
+    """
+    rows = _acceptance_rows(app, check=not no_check)
+    if as_json:
+        print_json(rows)
+        return
+    if not rows:
+        err.print(f"No licences accepted with 'always' for profile {app.selected}.")
+        return
+    table = Table(box=None, pad_edge=False)
+    for col in ("collection", "handle", "accepted", "status", "uuid"):
+        table.add_column(col)
+    for r in rows:
+        table.add_row(
+            escape(r["collection"] or ""),
+            r["handle"] or "",
+            r["accepted"],
+            r["status"],
+            r["collection_uuid"],
+        )
+    out.print(table)
+
+
+@license_.command("show")
+@click.argument("collection", metavar="COLLECTION")
+@json_option
+@profile_option
+@pass_app
+def license_show(app: App, collection: str, as_json: bool) -> None:
+    """Show the deposit licence of COLLECTION (handle, UUID or URL)."""
+    with app.client() as client:
+        coll = resolve_collection(client, collection)
+        lic = fetch_license(client, coll["uuid"])
+    acc = LicenseStore().get(app.selected, coll["uuid"])
+    data = {
+        "collection_uuid": coll["uuid"],
+        "collection": coll.get("name"),
+        "handle": coll.get("handle"),
+        "custom": lic.custom,
+        "sha256": lic.sha256,
+        "text": lic.text,
+        "always": None
+        if acc is None
+        else {
+            "accepted": acc.accepted,
+            "valid": acc.sha256 == lic.sha256,
+        },
+    }
+    if as_json:
+        print_json(data)
+        return
+    kind = "collection's own licence" if lic.custom else "repository default"
+    out.print(
+        f"[bold]{escape(coll.get('name') or '')}[/]  "
+        f"[cyan]{escape(coll.get('handle') or '')}[/]  [dim]{coll['uuid']}[/]"
+    )
+    out.print(f"{kind}, sha256 {lic.sha256}")
+    if acc is None:
+        out.print("not accepted with 'always'")
+    elif acc.sha256 == lic.sha256:
+        out.print(f"accepted with 'always' on {acc.accepted}")
+    else:
+        out.print(
+            f"accepted with 'always' on {acc.accepted}, but the text has changed "
+            "since: the next import asks again"
+        )
+    out.print()
+    out.print(escape(lic.text.strip() or "(DSpace gives no licence text.)"))
+
+
+@license_.command("forget")
+@click.argument("collections", nargs=-1, metavar="[COLLECTION]...")
+@profile_option
+@pass_app
+def license_forget(app: App, collections: tuple[str, ...]) -> None:
+    """Forget 'always' acceptances: of COLLECTION (handle, UUID or URL), or all.
+
+    Without COLLECTION, every acceptance of the profile is forgotten. The next
+    import asks again.
+
+    \b
+    Examples:
+      dspace-cli license forget 123456789/7
+      dspace-cli license forget --profile apoz
+    """
+    store = LicenseStore()
+    profile = app.selected
+    if not collections:
+        dropped = store.forget(profile)
+        err.print(
+            f"Forgot {len(dropped)} licence acceptance"
+            f"{'s' if len(dropped) != 1 else ''} of profile {escape(profile)}."
+        )
+        return
+    missing = []
+    for ref in collections:
+        _, ident = parse_object_id(ref)
+        dropped = store.forget(profile, ident)
+        if dropped:
+            err.print(f"Forgot the licence acceptance of {escape(ref)}.")
+        else:
+            missing.append(ref)
+    if missing:
+        raise NotFound(
+            "no licence accepted with 'always' for " + ", ".join(missing),
+            hint="dspace-cli license list",
+        )
+
+
+# --- form -------------------------------------------------------------------
+
+
+@cli.group(context_settings=CONTEXT)
+def form() -> None:
+    """Submission forms of collections."""
+
+
+def _field_row(
+    client: DSpaceClient, spec: Any, f: FieldSpec, *, values: bool
+) -> dict[str, Any]:
+    entries = None
+    if values and f.vocabulary and f.closed:
+        entries = [
+            {"value": e.get("value"), "display": e.get("display")}
+            for e in vocabulary_entries(client, spec, f.vocabulary)
+        ] or None
+    return {
+        "metadata": f.metadata,
+        "label": f.label,
+        "required": f.required,
+        "repeatable": f.repeatable,
+        "input_type": f.input_type,
+        "vocabulary": f.vocabulary,
+        "closed": f.closed,
+        "values": entries,
+        "type_bind": f.type_bind,
+        "regex": f.regex,
+        "alternatives": f.alternatives if len(f.alternatives) > 1 else [],
+    }
+
+
+def _values_text(r: dict[str, Any]) -> str:
+    if not r["vocabulary"]:
+        return ""
+    if not r["values"]:
+        return f"{r['vocabulary']} ({'closed' if r['closed'] else 'open'})"
+    vals = [str(v["value"]) for v in r["values"]]
+    shown = ", ".join(vals[:8]) + (f", … ({len(vals)})" if len(vals) > 8 else "")
+    return f"{r['vocabulary']}: {shown}"
+
+
+@form.command("show")
+@click.argument("collection", metavar="COLLECTION")
+@click.option(
+    "--no-values", is_flag=True, help="Do not read the values of closed lists."
+)
+@json_option
+@profile_option
+@pass_app
+def form_show(app: App, collection: str, no_values: bool, as_json: bool) -> None:
+    """Show the submission form of COLLECTION (handle, UUID or URL).
+
+    The sections (steps) of the collection's submission and the fields of its
+    forms: metadata key, label, required, repeatable, input type, value list
+    or vocabulary, and the types a field is shown for. These are the record
+    fields `import` puts into the form; any other field is an error unless
+    --force-metadata writes it to the item directly. Needs a login (DSpace
+    shows submission forms only to logged-in users).
+
+    \b
+    Examples:
+      dspace-cli form show 123456789/7
+      dspace-cli form show 123456789/7 --json | jq -r '.sections[].fields[].metadata'
+    """
+    with app.client(require_login=True) as client:
+        coll = resolve_collection(client, collection)
+        spec = load_form_spec(client, coll["uuid"])
+        sections = [
+            {
+                "id": s.id,
+                "type": s.type,
+                "mandatory": s.mandatory,
+                "form": s.form,
+                "fields": [
+                    _field_row(client, spec, f, values=not no_values) for f in s.fields
+                ],
+            }
+            for s in spec.sections
+        ]
+    data = {
+        "collection": {
+            "uuid": coll["uuid"],
+            "name": coll.get("name"),
+            "handle": coll.get("handle"),
+        },
+        "definition": spec.definition,
+        "sections": sections,
+        "protected": sorted(PROTECTED),
+    }
+    if as_json:
+        print_json(data)
+        return
+    out.print(
+        f"[bold]{escape(coll.get('name') or '')}[/]  "
+        f"[cyan]{escape(coll.get('handle') or '')}[/]  [dim]{coll['uuid']}[/]"
+    )
+    out.print(f"submission definition: {escape(str(spec.definition))}")
+    describe = {
+        "upload": "file upload",
+        "license": "deposit licence (granted by import once you accept it)",
+        "collection": "choice of collection",
+    }
+    for s in sections:
+        flags = "mandatory" if s["mandatory"] else "optional"
+        out.print()
+        if s["type"] != "submission-form":
+            what = describe.get(s["type"] or "", s["type"] or "?")
+            out.print(f"[bold]{escape(s['id'])}[/]  {escape(what)} [dim]({flags})[/]")
+            continue
+        out.print(
+            f"[bold]{escape(s['id'])}[/]  form {escape(str(s['form']))} "
+            f"[dim]({flags})[/]"
+        )
+        table = Table(box=None, pad_edge=False)
+        for col in ("metadata", "label", "req", "rep", "input", "values", "shown for"):
+            table.add_column(col)
+        for r in s["fields"]:
+            table.add_row(
+                r["metadata"],
+                escape(r["label"] or ""),
+                "yes" if r["required"] else "",
+                "yes" if r["repeatable"] else "",
+                escape(r["input_type"] or ""),
+                escape(_values_text(r)),
+                escape(", ".join(r["type_bind"])),
+            )
+        out.print(table)
+    out.print()
+    err.print(
+        "[dim]Record fields not listed here are not in the form: `import` stops "
+        "on them unless --force-metadata writes them to the item directly. "
+        f"Never imported: {', '.join(sorted(PROTECTED))}.[/]"
+    )
 
 
 def main() -> None:

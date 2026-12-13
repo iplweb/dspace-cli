@@ -47,6 +47,8 @@ class SectionSpec:
     type: str | None
     mandatory: bool
     form: str | None = None
+    # The form's fields in form order (submission-form sections only).
+    fields: list[FieldSpec] = field(default_factory=list)
 
 
 @dataclass
@@ -157,6 +159,7 @@ def load_form_spec(client: DSpaceClient, collection_uuid: str) -> FormSpec:
         spec.form = form_id
         form = client.get(f"config/submissionforms/{form_id}") or {}
         specs, req = parse_form(s["id"], form)
+        spec.fields = specs
         for fs in specs:
             fields.setdefault(fs.metadata, fs)
         required += req

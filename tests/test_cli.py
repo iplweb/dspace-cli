@@ -2,42 +2,10 @@ import json
 import stat
 import time
 
-import pytest
-from click.testing import CliRunner
+from conftest import PW_CMD, invoke
 from fake_dspace import EMAIL, PASSWORD, REST, make_jwt
 
-from dspace_cli.cli import cli
 from dspace_cli.config import StoredToken
-
-PW_CMD = 'printf "%s\\n" "$DSPACE_CLI_TEST_PW"'
-
-
-@pytest.fixture(autouse=True)
-def password_env(monkeypatch):
-    monkeypatch.setenv("DSPACE_CLI_TEST_PW", PASSWORD)
-
-
-@pytest.fixture
-def runner():
-    return CliRunner()
-
-
-def invoke(runner, *args, **kw):
-    return runner.invoke(cli, list(args), catch_exceptions=False, **kw)
-
-
-@pytest.fixture
-def configured(fake, runner):
-    r = invoke(runner, "config", "repo", "https://repo.test", "--profile", "t")
-    assert r.exit_code == 0, r.output
-    return fake
-
-
-@pytest.fixture
-def logged_in(configured, runner):
-    r = invoke(runner, "auth", "login", "--email", EMAIL, "--password-command", PW_CMD)
-    assert r.exit_code == 0, r.output
-    return configured
 
 
 def test_no_args_shows_help(runner):
@@ -176,12 +144,21 @@ def test_import_cli(logged_in, runner, tmp_path):
     assert r.exit_code == 1
     assert "valid: 1" in r.output and "invalid: 1" in r.output
     assert not (tmp_path / "records.import-log.jsonl").exists()
-    r = invoke(runner, "import", str(path), "--files-dir", str(tmp_path), "--workspace")
+    r = invoke(
+        runner,
+        "import",
+        str(path),
+        "--files-dir",
+        str(tmp_path),
+        "--workspace",
+        "--accept-license",
+    )
     assert r.exit_code == 1
     assert "workspace: 1" in r.output
     log = tmp_path / "records.import-log.jsonl"
     assert log.exists()
     recs.pop()
     path.write_text(json.dumps(recs))
+    # Only done records: no licence to accept, no terminal needed.
     r = invoke(runner, "import", str(path))
     assert r.exit_code == 0 and "skipped: 1" in r.output
