@@ -8,9 +8,16 @@ For each record, as dspace-angular does for a new submission:
 3. ``POST submission/workspaceitems/<id>`` multipart ``file`` per file;
 4. (``--force-metadata``) ``PATCH core/items/<uuid>`` with the fields that
    no form section holds, while the item is still the submitter's;
-5. deposit: ``add /sections/license/granted`` and
-   ``POST workflow/workflowitems`` (text/uri-list: the workspace item), or
-   leave it in the workspace.
+5. the deposit licence, if the submission has a licence step:
+   ``add /sections/<licence section>/granted`` (the UI's checkbox) — only once
+   the user has accepted the collection's licence (prompt, ``--accept-license``
+   or a stored "always" for the same text, see ``licenses``);
+6. deposit: ``POST workflow/workflowitems`` (text/uri-list: the workspace
+   item), or leave it in the workspace.
+
+Before anything is written, every record is checked and the licence of each
+collection the run writes to is settled (asked once per collection); records
+of a collection whose licence was declined are not written at all.
 
 The log (JSON Lines) gets one entry per step that matters: "created" right
 after the workspace item exists, then "deposited", "archived", "workspace",
@@ -43,11 +50,14 @@ from .forms import (
     match_vocabulary,
     vocabulary_entries,
 )
+from .licenses import License, LicenseStore, fetch_license
 from .records import Record, Value, file_digests
 
 DONE = {"deposited", "archived", "workspace"}
+# Answers to the licence prompt.
+YES, NO, ALWAYS = "yes", "no", "always"
 RESUMABLE = {"created", "failed"}
-# Validation messages fixed by the deposit itself (license granted then).
+# Licence validation messages: not shown for a submission left in the workspace.
 LICENSE_ERRORS = (
     "error.validation.license.required",
     "error.validation.license.notgranted",
@@ -61,6 +71,30 @@ PROTECTED = {
 }
 
 Reporter = Callable[[str, str], None]  # (level, message); level: info|ok|warn|error
+
+
+@dataclass
+class LicenseRequest:
+    """What the licence prompt shows for one collection."""
+
+    collection_uuid: str
+    collection_name: str | None
+    handle: str | None
+    license: License
+    # A stored "always" exists, but for another (older) text.
+    changed: bool = False
+    records: int = 0
+
+
+# Asks the user; returns YES, NO or ALWAYS.
+LicensePrompt = Callable[[LicenseRequest], str]
+
+
+@dataclass
+class LicenseDecision:
+    accepted: bool
+    how: str  # "--accept-license", "yes", "always", "no", "pending" (dry run)
+    sha256: str | None = None
 
 
 def now_iso() -> str:
@@ -121,6 +155,12 @@ class Plan:
     extra: dict[str, list[Value]] = field(default_factory=dict)
     errors: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    # The last log entry, when the record was imported before (skipped).
+    done: dict[str, Any] | None = None
+
+    @property
+    def needs_license(self) -> bool:
+        return bool(self.form and self.form.license)
 
 
 @dataclass
@@ -129,7 +169,11 @@ class Summary:
 
     @property
     def failed(self) -> int:
-        return self.counts["failed"] + self.counts["invalid"]
+        return (
+            self.counts["failed"]
+            + self.counts["invalid"]
+            + self.counts["license-declined"]
+        )
 
 
 class Importer:
@@ -145,6 +189,10 @@ class Importer:
         log: ImportLog | None = None,
         ui_url: str | None = None,
         report: Reporter | None = None,
+        accept_license: bool = False,
+        ask_license: LicensePrompt | None = None,
+        licenses: LicenseStore | None = None,
+        profile: str | None = None,
     ):
         self.client = client
         self.files_dir = files_dir
@@ -155,7 +203,15 @@ class Importer:
         self.log = log or ImportLog(None)
         self.ui_url = (ui_url or "").rstrip("/")
         self.report = report or (lambda level, msg: None)
+        # Licence: --accept-license; the prompt (None: no terminal to ask on);
+        # the stored "always" acceptances (None: none are read or written).
+        self.accept_license = accept_license
+        self.ask_license = ask_license
+        self.licenses = licenses
+        self.profile = profile
+        self.license_decisions: dict[str, LicenseDecision] = {}
         self._collections: dict[str, tuple[str, str | None]] = {}
+        self._handles: dict[str, str | None] = {}
         self._forms: dict[str, FormSpec] = {}
         self._submittable: set[str] | None = None
 
@@ -181,6 +237,7 @@ class Importer:
             if coll.get("type") not in (None, "collection"):
                 raise UsageError(f"{ref} is a {coll.get('type')}, not a collection")
             self._collections[ref] = (uuid, coll.get("name"))
+            self._handles[uuid] = coll.get("handle")
         return self._collections[ref]
 
     def form(self, uuid: str) -> FormSpec:
@@ -452,20 +509,20 @@ class Importer:
             if not item_uuid:
                 raise DSpaceError("the workspace item has no item to write metadata to")
             self._force_metadata(item_uuid, plan.extra)
+        lic = self._grant_license(plan, path, current)
         ws = self._ws(ws_id)
         errors = [
             e
             for e in ws.get("errors") or []
-            if self.deposit is False or e.get("message") not in LICENSE_ERRORS
+            if self.deposit or e.get("message") not in LICENSE_ERRORS
         ]
         edit_url = f"{self.ui_url}/workspaceitems/{ws_id}/edit" if self.ui_url else None
         if not self.deposit:
             for e in errors:
-                if e.get("message") not in LICENSE_ERRORS:
-                    self.report(
-                        "warn",
-                        f"DSpace: {e.get('message')} {', '.join(e.get('paths') or [])}",
-                    )
+                self.report(
+                    "warn",
+                    f"DSpace: {e.get('message')} {', '.join(e.get('paths') or [])}",
+                )
             self.log.write(
                 self._entry(
                     plan,
@@ -473,6 +530,7 @@ class Importer:
                     workspace_item=ws_id,
                     item=item_uuid,
                     url=edit_url,
+                    **lic,
                 )
             )
             self.report(
@@ -490,12 +548,6 @@ class Importer:
                 f"DSpace reports problems, not deposited: {listed}",
                 hint=f"fix workspace item {ws_id}"
                 + (f" at {edit_url}" if edit_url else ""),
-            )
-        sections = ws.get("sections") or {}
-        if "license" in sections and not (sections.get("license") or {}).get("granted"):
-            self.client.patch(
-                path,
-                [{"op": "add", "path": "/sections/license/granted", "value": "true"}],
             )
         href = ((ws.get("_links") or {}).get("self") or {}).get(
             "href"
@@ -523,11 +575,39 @@ class Importer:
                 item=item_uuid,
                 workflow_item=(wf or {}).get("id"),
                 handle=item.get("handle"),
-                license_granted="license" in sections,
+                **lic,
             )
         )
         self.report("ok", msg + (f" (item {item_uuid})" if item_uuid else ""))
         return status
+
+    def _grant_license(
+        self, plan: Plan, path: str, current: dict[str, Any]
+    ) -> dict[str, Any]:
+        """Tick the licence step, once accepted. Returns the fields for the log."""
+        section = plan.form.license if plan.form else None
+        if section is None:
+            return {}
+        decision = self.license_decisions.get(plan.collection_uuid or "")
+        if decision is None or not decision.accepted:
+            # settle_licenses() keeps such records from being written at all.
+            raise UsageError("the deposit licence of this collection is not accepted")
+        if not (current.get(section.id) or {}).get("granted"):
+            self.client.patch(
+                path,
+                [
+                    {
+                        "op": "add",
+                        "path": f"/sections/{section.id}/granted",
+                        "value": "true",
+                    }
+                ],
+            )
+        return {
+            "license_granted": True,
+            "license_sha256": decision.sha256,
+            "license_accepted": decision.how,
+        }
 
     def _force_metadata(self, item_uuid: str, extra: dict[str, list[Value]]) -> None:
         item = self.client.get(f"core/items/{item_uuid}") or {}
@@ -549,25 +629,154 @@ class Importer:
     def run(self, records: list[Record]) -> Summary:
         summary = Summary()
         total = len(records)
-        for record in records:
-            self.report("head", f"[{record.index}/{total}] {record.label}")
-            status = self.process(record)
+        if total > 1:
+            self.report("info", f"checking {total} records…")
+        plans = [self.prepare(record) for record in records]
+        self.settle_licenses(plans)
+        for plan in plans:
+            self.report("head", f"[{plan.record.index}/{total}] {plan.record.label}")
+            status = self.execute(plan)
             summary.counts[status] += 1
         return summary
 
     def process(self, record: Record) -> str:
+        plan = self.prepare(record)
+        self.settle_licenses([plan])
+        return self.execute(plan)
+
+    def prepare(self, record: Record) -> Plan:
+        """Everything before a write: files, the log, the checks against DSpace."""
         plan = self.plan(record)
         prev = self.log.last(plan.key)
         if prev and prev.get("status") in DONE and not plan.errors:
-            where = prev.get("item") or f"workspace item {prev.get('workspace_item')}"
-            self.report("ok", f"skipped: already imported ({prev['status']}, {where})")
-            return "skipped"
+            plan.done = prev
+            return plan
         try:
             self.validate(plan)
         except AuthRequired:
             raise
         except DSpaceCliError as exc:
             plan.errors.append(str(exc))
+        return plan
+
+    # --- Licence ------------------------------------------------------------
+
+    def settle_licenses(self, plans: list[Plan]) -> None:
+        """Decide the deposit licence of every collection the plans write to.
+
+        Runs before anything is written. Without a way to ask (no terminal)
+        and with neither --accept-license nor a stored "always" for the
+        current text, raises UsageError: then nothing is written at all.
+        """
+        needed: dict[str, list[Plan]] = {}
+        for plan in plans:
+            if plan.done or plan.errors or not plan.needs_license:
+                continue
+            needed.setdefault(plan.collection_uuid or "", []).append(plan)
+        missing: list[str] = []
+        for uuid, group in needed.items():
+            if uuid in self.license_decisions:
+                continue
+            decision = self._decide_license(uuid, group)
+            if decision is None:
+                missing.append(self._coll_label(uuid, group[0].collection_name))
+            else:
+                self.license_decisions[uuid] = decision
+        if missing:
+            raise UsageError(
+                "the deposit licence of "
+                + ", ".join(missing)
+                + " has not been accepted and there is no terminal to ask on; "
+                "nothing was written",
+                hint="read it with `dspace-cli license show COLLECTION`, then run "
+                "again with --accept-license (or answer 'always' once in a terminal)",
+            )
+
+    def _coll_label(self, uuid: str, name: str | None) -> str:
+        return f"{name or 'collection'} ({self._handles.get(uuid) or uuid})"
+
+    def _decide_license(self, uuid: str, group: list[Plan]) -> LicenseDecision | None:
+        label = self._coll_label(uuid, group[0].collection_name)
+        lic = fetch_license(self.client, uuid)
+        stored = (
+            self.licenses.get(self.profile, uuid)
+            if self.licenses is not None and self.profile
+            else None
+        )
+        valid = stored is not None and stored.sha256 == lic.sha256
+        changed = stored is not None and not valid
+        if self.accept_license:
+            self.report(
+                "info", f"deposit licence of {label}: accepted (--accept-license)"
+            )
+            return LicenseDecision(True, "--accept-license", lic.sha256)
+        if valid:
+            assert stored is not None
+            self.report(
+                "info",
+                f"deposit licence of {label}: accepted with 'always' on "
+                f"{stored.accepted}, text unchanged",
+            )
+            return LicenseDecision(True, "always", lic.sha256)
+        state = (
+            f"the text changed since you accepted it with 'always' on {stored.accepted}"
+            if changed and stored is not None
+            else "not accepted yet"
+        )
+        if self.dry_run:
+            then = (
+                "a real run asks before writing"
+                if self.ask_license is not None
+                else "a real run stops: no terminal to ask on (use --accept-license)"
+            )
+            self.report("warn", f"deposit licence of {label}: {state}; {then}")
+            return LicenseDecision(False, "pending", lic.sha256)
+        if self.ask_license is None:
+            return None
+        answer = self.ask_license(
+            LicenseRequest(
+                collection_uuid=uuid,
+                collection_name=group[0].collection_name,
+                handle=self._handles.get(uuid),
+                license=lic,
+                changed=changed,
+                records=len(group),
+            )
+        )
+        if answer == ALWAYS and self.licenses is not None and self.profile:
+            self.licenses.accept(
+                self.profile,
+                uuid,
+                lic,
+                collection=group[0].collection_name,
+                handle=self._handles.get(uuid),
+                rest=self.client.rest,
+            )
+            self.report(
+                "ok",
+                f"deposit licence of {label}: accepted, remembered until its "
+                "text changes (dspace-cli license forget to undo)",
+            )
+            return LicenseDecision(True, "always", lic.sha256)
+        if answer in (YES, ALWAYS):
+            self.report("ok", f"deposit licence of {label}: accepted for this run")
+            return LicenseDecision(True, "yes", lic.sha256)
+        n = len(group)
+        self.report(
+            "warn",
+            f"deposit licence of {label}: not accepted; "
+            f"{n} record{'s' if n != 1 else ''} of it will not be written",
+        )
+        return LicenseDecision(False, "no", lic.sha256)
+
+    # --- One record ---------------------------------------------------------
+
+    def execute(self, plan: Plan) -> str:
+        if plan.done:
+            prev = plan.done
+            where = prev.get("item") or f"workspace item {prev.get('workspace_item')}"
+            self.report("ok", f"skipped: already imported ({prev['status']}, {where})")
+            return "skipped"
         for w in plan.warnings:
             self.report("warn", w)
         if plan.errors:
@@ -591,6 +800,17 @@ class Importer:
                 f"[{plan.form.definition if plan.form else '?'}], {action}",
             )
             return "valid"
+        if plan.needs_license:
+            decision = self.license_decisions.get(plan.collection_uuid or "")
+            if decision is None or not decision.accepted:
+                label = self._coll_label(
+                    plan.collection_uuid or "", plan.collection_name
+                )
+                self.report(
+                    "error",
+                    f"not written: you did not accept the deposit licence of {label}",
+                )
+                return "license-declined"
         started = time.monotonic()
         try:
             status = self.write(plan)

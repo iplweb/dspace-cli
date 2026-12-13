@@ -156,6 +156,8 @@ FORMS = {
     },
 }
 
+DEFAULT_LICENSE = "NOTICE: by submitting you grant the repository a licence."
+
 VOCABS = {
     "common_iso_languages": [("English", "en"), ("Polish", "pl"), ("German", "de_DE")],
     "common_types": [("Article", "Article"), ("Book chapter", "Book chapter")],
@@ -197,6 +199,11 @@ class FakeDSpace:
         self.renewals = 0
         self.fail_upload = 0
         self.submit_authorized = {COLL, COLL2}
+        # Collection uuid -> its own licence text (others: DEFAULT_LICENSE).
+        self.licenses: dict[str, str] = {}
+        self.default_license = DEFAULT_LICENSE
+        # Collections whose submission has no licence step.
+        self.no_license_step: set[str] = set()
 
     # --- plumbing -----------------------------------------------------------
 
@@ -313,6 +320,13 @@ class FakeDSpace:
             return self._resp(
                 200, page("collections", [self._coll(COLL), self._coll(COLL2)])
             )
+        m = re.fullmatch(r"/core/collections/([0-9a-f-]{36})/license", path)
+        if m:
+            if m.group(1) not in (COLL, COLL2):
+                return self._resp(404, {"message": "not found"})
+            own = self.licenses.get(m.group(1))
+            text = own if own is not None else self.default_license
+            return self._resp(200, {"custom": own is not None, "text": text})
         m = re.fullmatch(r"/core/collections/([0-9a-f-]{36})", path)
         if m:
             if m.group(1) not in (COLL, COLL2):
@@ -339,6 +353,10 @@ class FakeDSpace:
                     },
                 }
                 for s in SECTIONS
+                if not (
+                    s["sectionType"] == "license"
+                    and q.get("uuid") in self.no_license_step
+                )
             ]
             return self._resp(
                 200,
@@ -509,6 +527,8 @@ class FakeDSpace:
                 "license": {"granted": False},
             },
         }
+        if coll in self.no_license_step:
+            del self.ws[ws_id]["sections"]["license"]
         return self._resp(201, self._ws_json(self.ws[ws_id]))
 
     def _errors(self, ws: dict[str, Any]) -> list[dict[str, Any]]:
@@ -530,7 +550,7 @@ class FakeDSpace:
                     "paths": ["/sections/upload"],
                 }
             )
-        if not s["license"]["granted"]:
+        if "license" in s and not s["license"]["granted"]:
             errors.append(
                 {
                     "message": "error.validation.license.notgranted",

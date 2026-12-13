@@ -50,6 +50,7 @@ def client(fake):
 
 
 def run(client, workdir, recs, **kw):
+    kw.setdefault("accept_license", True)
     messages = []
     log = kw.pop("log", None) or ImportLog(workdir / "log.jsonl")
     imp = Importer(
@@ -151,7 +152,8 @@ def test_workspace_mode(fake, client, workdir):
     summary, messages, _ = run(client, workdir, [record()], deposit=False)
     assert summary.counts == {"workspace": 1}
     (ws,) = fake.ws.values()
-    assert ws["sections"]["license"]["granted"] is False
+    # Accepted (here: accept_license=True): granted in the workspace item too.
+    assert ws["sections"]["license"]["granted"] is True
     assert len(ws["sections"]["upload"]["files"]) == 1
     assert any("/workspaceitems/100/edit" in m for _, m in messages)
 

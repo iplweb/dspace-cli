@@ -22,6 +22,11 @@ GitHub: log in once, then run commands.
   submissions: into the fields of the collection's own submission form, with
   the file uploaded, then deposited into the review workflow (or left in your
   workspace). Dry run, an import log, safe to re-run.
+- the **deposit licence** of each collection is shown and you accept it
+  (`yes` for this run, `always` until its text changes) — or
+  `--accept-license` for scripts,
+- `form show`: the fields of a collection's submission form, to see where
+  your records' fields will land.
 
 Every write goes through the same REST calls the DSpace web UI makes for a
 new submission, with your account's permissions: nothing an editor would not
@@ -63,7 +68,11 @@ before the command, or as `DSPACE_CLI_PROFILE`).
 | `collections [--submittable]` | the community/collection tree with handles and UUIDs; `--submittable`: only collections you may submit to |
 | `items search [QUERY] [--scope H] [-n N] [--page P] [--sort F,DESC]` | discovery search (Solr syntax) |
 | `item show HANDLE\|UUID\|URL` | metadata, bundles and files (`items show` is the same) |
-| `import RECORDS [--files-dir D] [--collection H] [--dry-run] [--deposit\|--workspace] [--log F] [--force-metadata]` | import records as submissions |
+| `import RECORDS [--files-dir D] [--collection H] [--dry-run] [--deposit\|--workspace] [--accept-license] [--log F] [--force-metadata]` | import records as submissions |
+| `form show COLLECTION [--no-values]` | the collection's submission sections and form fields (metadata key, label, required, repeatable, input type, value list/vocabulary, type-bind) |
+| `license show COLLECTION` | the collection's deposit licence text and whether you accepted it with `always` |
+| `license list [--no-check]` | licences accepted with `always` (profile), and whether each text is still the one accepted |
+| `license forget [COLLECTION]...` | forget `always` acceptances: of the collections given, or all of the profile |
 
 Examples:
 
@@ -71,11 +80,13 @@ Examples:
 dspace-cli collections --json | jq -r '.. | objects | select(.type=="collection") | .handle'
 dspace-cli items search 'dc.contributor.author:Kowalski*' --scope 123456789/7
 dspace-cli item show 123456789/42 --json
+dspace-cli form show 123456789/7 --json | jq -r '.sections[].fields[].metadata'
 dspace-cli --profile local auth status
 ```
 
-Exit codes: `0` success, `1` error (also: some records of an import failed),
-`2` bad usage or input, `3` not logged in / session expired / access denied,
+Exit codes: `0` success, `1` error (also: some records of an import failed
+or were not written because their collection's licence was declined),
+`2` bad usage or input (also: a licence to accept and no terminal to ask on), `3` not logged in / session expired / access denied,
 `4` not found, `130` interrupted.
 
 ## Configuration and login
@@ -98,6 +109,8 @@ Files are in `~/.config/dspace-cli/` (`$XDG_CONFIG_HOME/dspace-cli`;
 
 - `tokens/<profile>.json` (mode 600, directory 700): the DSpace JWT and its
   expiry.
+- `licenses.json` (mode 600): deposit licences accepted with `always`, see
+  [Deposit licence](#deposit-licence).
 
 The password is read from the first line of `--password-command`'s output
 (run by your shell) or asked for at a prompt; it is never accepted as a
@@ -122,7 +135,9 @@ dspace-cli import records.json --files-dir pdf/ --workspace # leave as drafts
 ```
 
 The dry run needs a login too: DSpace shows submission forms only to
-logged-in users.
+logged-in users. `dspace-cli form show COLLECTION` lists the fields of a
+collection's form: a record field that is not there is an error unless
+`--force-metadata` is given.
 
 ### Record format
 
@@ -192,15 +207,95 @@ For each record, in order:
    the item's metadata (`PATCH /api/core/items/<uuid>`), while the item is
    still your workspace item. Without it such fields are an error, listed by
    name.
-6. `--deposit` (default): the collection's deposit licence is accepted for
-   you (`add /sections/license/granted`, the UI's checkbox), and
-   `POST /api/workflow/workflowitems` with the workspace item hands the
-   submission to the collection's reviewers. A collection without a review
-   workflow archives it at once. If DSpace still reports a problem (a
-   required field, a missing file), nothing is deposited and the error says
-   which workspace item to fix.
+6. If the submission has a licence step: the licence is granted
+   (`add /sections/<licence section>/granted`, the UI's checkbox) — only
+   once you have accepted it, see [Deposit licence](#deposit-licence). This
+   is done with `--workspace` too, so the draft is complete.
+7. `--deposit` (default): `POST /api/workflow/workflowitems` with the
+   workspace item hands the submission to the collection's reviewers. A
+   collection without a review workflow archives it at once. If DSpace still
+   reports a problem (a required field, a missing file), nothing is deposited
+   and the error says which workspace item to fix.
    `--workspace`: the submission stays in your MyDSpace workspace, to be
    checked and deposited in the web UI (its link is printed).
+
+All records are checked (step 1) and the licences settled before the first
+write.
+
+### Deposit licence
+
+A collection whose submission has a licence step takes a submission only with
+its deposit licence granted. The text comes from
+`GET /api/core/collections/<uuid>/license`: the collection's own licence, or
+the repository's default one when it has none (DSpace says which:
+`custom`). Before anything is written, for each collection the import will
+write to (records already done or invalid do not count), in the order the
+collections first appear:
+
+- with `--accept-license`: accepted, nothing shown;
+- accepted before with `always` and the text is the same (sha256): accepted,
+  nothing shown;
+- otherwise, in a terminal, the whole text is shown and you are asked
+  `Accept? [y]es / [n]o / [a]lways`:
+  - `yes`: accepted for this run;
+  - `no`: the records of that collection are not written (nothing in DSpace,
+    nothing in the log), each says so, the other collections go on, and the
+    import ends with exit code 1;
+  - `always`: accepted, and remembered for this profile and collection with
+    the sha256 of the text. While the text stays the same you are not asked
+    again; when it changes, it is shown again ("has changed") and you are
+    asked again;
+- without a terminal (stdin is not a TTY): the import stops before writing
+  anything, naming the collections, with the hint `--accept-license`.
+
+`--dry-run` never asks and never stores: it says for each collection whether
+the licence would be asked about, is accepted with `always` (and still the
+same text), or has changed since.
+
+```console
+$ dspace-cli import records.json --files-dir pdf/
+2 records -> https://repozytorium-apoz.iplweb.pl as jan@example.org (deposit); log records.import-log.jsonl
+  checking 2 records…
+
+Deposit licence of Artykuły (123456789/7)
+repository default ──────────────────────────────────────────────────────
+Licencja na udostępnianie utworu w repozytorium
+…
+─────────────────────────────────────────────────────────────────────────
+Accepting it grants it for the 2 records of this collection in this import (the licence step of the submission).
+Accept? [y]es / [n]o / [a]lways a
+  deposit licence of Artykuły (123456789/7): accepted, remembered until its text changes (dspace-cli license forget to undo)
+[1/2] #1 kowalski-2024 “Fire safety of timber buildings”
+…
+```
+
+`always` acceptances are kept in `licenses.json` in the config directory
+(mode 600):
+
+```json
+{
+  "version": 1,
+  "profiles": {
+    "apoz": {
+      "c197ca47-2191-4559-a18e-d2ad0e732be1": {
+        "sha256": "1edc7912eb96997943583324ef3ed4bf802d71f1e30e5593b3992473124efc0c",
+        "accepted": "2026-12-13T15:02:09+00:00",
+        "collection": "Artykuły",
+        "handle": "123456789/7",
+        "custom": false,
+        "rest": "https://repozytorium-apoz.iplweb.pl/server/api"
+      }
+    }
+  }
+}
+```
+
+The hash is the sha256 of the licence text exactly as DSpace returns it
+(UTF-8). `dspace-cli license list` shows them (and checks each against the
+current text), `dspace-cli license show COLLECTION` prints a licence,
+`dspace-cli license forget [COLLECTION]...` removes them. Removing a profile
+(`config remove`) or pointing it at another repository (`config repo`) drops
+its acceptances too.
 
 ### Import log and re-runs
 
@@ -208,8 +303,11 @@ Each step that matters is appended to the log (JSON Lines, default
 `records.import-log.jsonl` next to the records file; `--log` to choose):
 
 ```json
-{"time": "2026-12-13T15:02:11+00:00", "key": "9f2c…", "status": "deposited", "record": 1, "id": "kowalski-2024", "title": "Fire safety of timber buildings", "files": ["kowalski-2024.pdf"], "sha256": "9f2c…", "collection": "c197ca47-…", "item": "5d0e…", "workflow_item": 1234, "license_granted": true}
+{"time": "2026-12-13T15:02:11+00:00", "key": "9f2c…", "status": "deposited", "record": 1, "id": "kowalski-2024", "title": "Fire safety of timber buildings", "files": ["kowalski-2024.pdf"], "sha256": "9f2c…", "collection": "c197ca47-…", "item": "5d0e…", "workflow_item": 1234, "license_granted": true, "license_sha256": "1edc…", "license_accepted": "always"}
 ```
+
+`license_accepted` says how the licence was accepted: `yes`, `always` (now or
+earlier) or `--accept-license`; `license_sha256` is the text accepted.
 
 `key` is the sha256 of the record's (first) file, or of its metadata if it
 has none. `status`: `created` (the workspace item exists), `deposited`,
