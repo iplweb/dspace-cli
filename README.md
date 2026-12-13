@@ -3,6 +3,12 @@
 [![tests](https://github.com/iplweb/dspace-cli/actions/workflows/tests.yml/badge.svg)](https://github.com/iplweb/dspace-cli/actions/workflows/tests.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
+> **dspace-cli is an independent, third-party set of command-line tools.** It is
+> not part of DSpace and is not affiliated with, endorsed by or supported by
+> LYRASIS or the DSpace project. It is not the `dspace` command that ships with
+> DSpace (the server-side CLI, `[dspace]/bin/dspace`); it talks to a DSpace
+> server only through its public REST API.
+
 A command line client for the REST API of [DSpace](https://dspace.org) 7, 8, 9
 and 10. Work with a remote repository from a terminal, the way `gh` works with
 GitHub: log in once, then run commands.
@@ -21,7 +27,6 @@ Every write goes through the same REST calls the DSpace web UI makes for a
 new submission, with your account's permissions: nothing an editor would not
 see in the review queue.
 
-> Unofficial. Not affiliated with LYRASIS or the DSpace project.
 
 ## Installation
 
