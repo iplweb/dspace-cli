@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from fake_dspace import COLL, EMAIL, PASSWORD, REST
+from fake_dspace import COLL, COLL2, EMAIL, PASSWORD, REST
 
 from dspace_cli.client import DSpaceClient
 from dspace_cli.errors import UsageError
@@ -280,3 +280,22 @@ def test_default_collection(fake, client, workdir):
     del rec["collection"]
     summary, _, _ = run(client, workdir, [rec], default_collection=COLL)
     assert summary.counts == {"deposited": 1}
+
+
+def test_collection_by_name_or_path(fake, client, workdir):
+    recs = [
+        record(id="a", collection="Rozdziały"),
+        record(id="b", file="other.pdf", collection="Publikacje pracowników/Artykuły"),
+    ]
+    summary, _, log = run(client, workdir, recs)
+    assert summary.counts == {"deposited": 2}
+    done = [e for e in log.state.values() if e["status"] == "deposited"]
+    assert {e["id"]: e["collection"] for e in done} == {"a": COLL2, "b": COLL}
+    # The community tree was read once for both records.
+    assert fake.calls.count(("GET", "/core/communities/search/top")) == 1
+
+
+def test_unknown_collection_name_is_a_record_error(fake, client, workdir):
+    summary, messages, _ = run(client, workdir, [record(collection="Artykuy")])
+    assert summary.counts == {"invalid": 1}
+    assert any("no collection named 'Artykuy'" in m for _, m in messages)

@@ -52,6 +52,7 @@ from .forms import (
 )
 from .licenses import License, LicenseStore, fetch_license
 from .records import Record, Value, file_digests
+from .tree import Resolver, is_id
 
 DONE = {"deposited", "archived", "workspace"}
 # Answers to the licence prompt.
@@ -214,6 +215,7 @@ class Importer:
         self._handles: dict[str, str | None] = {}
         self._forms: dict[str, FormSpec] = {}
         self._submittable: set[str] | None = None
+        self.resolver = Resolver(client)
 
     # --- Collections and forms ----------------------------------------------
 
@@ -230,7 +232,12 @@ class Importer:
     def collection(self, ref: str) -> tuple[str, str | None]:
         if ref not in self._collections:
             try:
-                uuid = self.client.resolve(ref)
+                uuid = self.resolver.resolve(ref)
+            except NotFound as exc:
+                if is_id(ref):
+                    raise UsageError(f"collection {ref} not found") from None
+                raise UsageError(str(exc)) from None
+            try:
                 coll = self.client.get(f"core/collections/{uuid}") or {}
             except NotFound:
                 raise UsageError(f"collection {ref} not found") from None

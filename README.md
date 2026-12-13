@@ -26,7 +26,9 @@ GitHub: log in once, then run commands.
   (`yes` for this run, `always` until its text changes) — or
   `--accept-license` for scripts,
 - `form show`: the fields of a collection's submission form, to see where
-  your records' fields will land.
+  your records' fields will land,
+- collections given by **name or path** (`"Artykuły"`,
+  `"Publikacje pracowników/Artykuły"`) wherever a handle or UUID is taken.
 
 Every write goes through the same REST calls the DSpace web UI makes for a
 new submission, with your account's permissions: nothing an editor would not
@@ -66,9 +68,9 @@ before the command, or as `DSPACE_CLI_PROFILE`).
 | `auth login [--email E] [--password-command CMD]` | log in; the token is stored, the password is not |
 | `auth status`, `auth logout` | who you are (checked with DSpace); end the session |
 | `collections [--submittable]` | the community/collection tree with handles and UUIDs; `--submittable`: only collections you may submit to |
-| `items search [QUERY] [--scope H] [-n N] [--page P] [--sort F,DESC]` | discovery search (Solr syntax) |
+| `items search [QUERY] [--scope C] [-n N] [--page P] [--sort F,DESC]` | discovery search (Solr syntax) |
 | `item show HANDLE\|UUID\|URL` | metadata, bundles and files (`items show` is the same) |
-| `import RECORDS [--files-dir D] [--collection H] [--dry-run] [--deposit\|--workspace] [--accept-license] [--log F] [--force-metadata]` | import records as submissions |
+| `import RECORDS [--files-dir D] [--collection C] [--dry-run] [--deposit\|--workspace] [--accept-license] [--log F] [--force-metadata]` | import records as submissions |
 | `form show COLLECTION [--no-values]` | the collection's submission sections and form fields (metadata key, label, required, repeatable, input type, value list/vocabulary, type-bind) |
 | `license show COLLECTION` | the collection's deposit licence text and whether you accepted it with `always` |
 | `license list [--no-check]` | licences accepted with `always` (profile), and whether each text is still the one accepted |
@@ -81,6 +83,7 @@ dspace-cli collections --json | jq -r '.. | objects | select(.type=="collection"
 dspace-cli items search 'dc.contributor.author:Kowalski*' --scope 123456789/7
 dspace-cli item show 123456789/42 --json
 dspace-cli form show 123456789/7 --json | jq -r '.sections[].fields[].metadata'
+dspace-cli form show "Publikacje pracowników/Artykuły"
 dspace-cli --profile local auth status
 ```
 
@@ -88,6 +91,29 @@ Exit codes: `0` success, `1` error (also: some records of an import failed
 or were not written because their collection's licence was declined),
 `2` bad usage or input (also: a licence to accept and no terminal to ask on), `3` not logged in / session expired / access denied,
 `4` not found, `130` interrupted.
+
+### Naming a collection
+
+`COLLECTION` (and `--collection`, `--scope`, a record's `collection`) is
+any of:
+
+- a UUID, a handle (`123456789/7`, `hdl:123456789/7`) or a URL of the
+  collection; these come first. A bare handle-like value that is no handle
+  in the repository (`2024/Reports`) is then tried as a path;
+- a name, `Artykuły`, when only one collection has it;
+- a path, `Community/Subcommunity/Collection`, matched against the end of
+  the collection's full path from its top community, so a path from any
+  level works, the full one too: `Publikacje pracowników/Artykuły`,
+  `Faculty/Department/Articles`, `Department/Articles`. A `/` inside a
+  name is written `\/` (`Reports 2024\/25`), a backslash `\\`.
+
+Names are compared exactly first (after Unicode NFC normalization and
+trimming spaces); only when that finds nothing, without regard to case and
+runs of spaces. Several matches are an error that lists them with their full
+paths and handles (give more of the path, or the handle); no match is an
+error that lists similar names. `--scope` also takes a community. The tree is
+read from the REST API (`core/communities/search/top`, then each community's
+subcommunities and collections) once per run, and only when a name is given.
 
 ## Configuration and login
 
@@ -175,8 +201,9 @@ Lines). A record is an object with Dublin Core keys, as written by
 - `file`: the file to upload, relative to `--files-dir` (default: the
   directory of the records file), or a list of files. Optional if the
   collection does not require a file.
-- `collection`: handle, UUID or URL of the target collection; records without
-  one go to `--collection`.
+- `collection`: handle, UUID, URL, name or path of the target collection
+  (see [Naming a collection](#naming-a-collection)); records without one go
+  to `--collection`.
 - `id`: optional, your own identifier, shown in messages and the log.
 - Other keys without a dot are ignored with a warning.
 

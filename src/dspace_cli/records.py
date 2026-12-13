@@ -7,7 +7,7 @@ are metadata fields (``dc.title``, ``dc.contributor.author`` — a trailing
 
 - ``file``: path of the file to upload, relative to ``--files-dir`` (or a list
   of paths; ``files`` is accepted too);
-- ``collection``: handle, UUID or URL of the target collection (else
+- ``collection``: handle, UUID, URL, name or path of the target collection (else
   ``--collection``);
 - ``id``: your own identifier of the record, shown in messages and the log;
 - ``metadata``: an object with more fields, merged with the top-level ones.
@@ -111,7 +111,9 @@ def normalise(raw: Any, index: int) -> Record:
         raise UsageError(f"record #{index}: 'file' must be a path or a list of paths")
     collection = raw.get("collection")
     if collection is not None and not isinstance(collection, str):
-        raise UsageError(f"record #{index}: 'collection' must be a handle or UUID")
+        raise UsageError(
+            f"record #{index}: 'collection' must be a handle, UUID, name or path"
+        )
     rid = raw.get("id")
     return Record(
         index=index,

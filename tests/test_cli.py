@@ -162,3 +162,10 @@ def test_import_cli(logged_in, runner, tmp_path):
     # Only done records: no licence to accept, no terminal needed.
     r = invoke(runner, "import", str(path))
     assert r.exit_code == 0 and "skipped: 1" in r.output
+
+
+def test_search_scope_by_name(configured, runner):
+    r = invoke(runner, "items", "search", "--scope", "Publikacje pracowników")
+    assert r.exit_code == 0, r.output
+    r = invoke(runner, "items", "search", "--scope", "Nowhere")
+    assert r.exit_code == 4 and "no collection or community named" in r.output

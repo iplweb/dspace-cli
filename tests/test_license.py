@@ -365,3 +365,22 @@ def test_form_show(logged_in, runner):
 def test_form_show_needs_login(configured, runner):
     r = invoke(runner, "form", "show", "123456789/7")
     assert r.exit_code == 3
+
+
+def test_form_show_by_name_and_path(logged_in, runner):
+    for ref in ("Artykuły", "Publikacje pracowników/Artykuły", "artykuły"):
+        data = json.loads(invoke(runner, "form", "show", ref, "--json").output)
+        assert data["collection"]["handle"] == "123456789/7", ref
+    r = invoke(runner, "form", "show", "Artykuy")
+    assert r.exit_code == 4
+    assert "no collection named 'Artykuy'" in r.output
+    assert "Publikacje pracowników/Artykuły  (123456789/7" in r.output
+
+
+def test_license_show_and_forget_by_name(logged_in, runner, records, config_dir, tty):
+    invoke(runner, "import", str(records(rec("b.pdf", "Rozdziały"))), input="a\n")
+    r = invoke(runner, "license", "show", "Rozdziały")
+    assert r.exit_code == 0 and "123456789/8" in r.output
+    r = invoke(runner, "license", "forget", "Publikacje pracowników/Rozdziały")
+    assert r.exit_code == 0 and "Forgot" in r.output
+    assert json.loads(store_file(config_dir).read_text())["profiles"] == {}

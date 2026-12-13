@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- A collection can be given by name (`"Artykuły"`, when unique) or path
+  (`"Publikacje pracowników/Artykuły"`, the end of the path from the top
+  community; `\/` for a slash in a name) wherever a handle or UUID is taken:
+  `form show`, `license show|forget`, `import --collection` and a record's
+  `collection`, `items search --scope` (communities too). UUIDs, handles and
+  URLs come first. Names are matched exactly, then without regard to case;
+  several matches are an error listing their paths and handles, none an
+  error listing similar names.
+
 ## 0.1.0 — 2026-12-13
 
 First version.
