@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "dspace-cli"
 dynamic = ["version"]
-description = "Command line client for the DSpace 7-10 REST API: log in once, browse collections, search and show items, and import publications (metadata + files) as submissions."
+description = "Unofficial, independent command line client for the DSpace 7-10 REST API (not affiliated with DSpace or LYRASIS): log in once, browse collections, search and show items, and import publications (metadata + files) as submissions."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
