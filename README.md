@@ -211,9 +211,26 @@ Lines). A record is an object with Dublin Core keys, as written by
   taken as text), an object `{"value": "…", "language": "en"}`, or a list of
   these. Empty values are dropped. Fields may also be given in a nested
   `"metadata": {…}` object.
-- `file`: the file to upload, relative to `--files-dir` (default: the
-  directory of the records file), or a list of files. Optional if the
-  collection does not require a file.
+- `file` (or `files`): the file to upload, relative to `--files-dir`
+  (default: the directory of the records file), or a list of files.
+  Optional if the collection does not require a file. An entry can also be
+  an object:
+
+  ```json
+  "files": [
+    {"path": "kowalski-2024.pdf", "name": "Kowalski 2024.pdf",
+     "description": "Full text"},
+    {"path": "data/k24.bin", "name": "kowalski-2024-data.csv",
+     "description": "Measurements"}
+  ]
+  ```
+
+  `path` is required; `name` is the file's name in DSpace (default: the
+  local file name; the mimetype is guessed from it, so it should have the
+  right extension; no slashes), `description` the file's description
+  (`dc.description` of the bitstream). With several files the first one
+  becomes the item's primary file. Two files with the same name are an
+  error. Other keys are an error.
 - `collection`: handle, UUID, URL, name or path of the target collection
   (see [Naming a collection](#naming-a-collection)); records without one go
   to `--collection`.
@@ -242,7 +259,12 @@ For each record, in order:
    submission (workspace item) in the collection.
 3. One `PATCH` of the workspace item with `add /sections/<section>/<field>`
    for each field, into the section of the form that has the field.
-4. The file: `POST /api/submission/workspaceitems/<id>` (multipart `file`).
+4. The file: `POST /api/submission/workspaceitems/<id>` (multipart `file`,
+   under its `name`). Then, if a file has a `description` or there are
+   several files, one `PATCH` of the workspace item with
+   `add /sections/upload/files/<n>/metadata/dc.description` per described
+   file and `add /sections/upload/primary` (the first file). Files already
+   uploaded and described in an earlier run are left as they are.
 5. With `--force-metadata`: fields that no form section has are written into
    the item's metadata (`PATCH /api/core/items/<uuid>`), while the item is
    still your workspace item. Without it such fields are an error, listed by

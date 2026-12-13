@@ -139,6 +139,7 @@ class FileInfo:
     md5: str
     size: int
     mimetype: str
+    description: str | None = None
 
 
 @dataclass
@@ -258,8 +259,8 @@ class Importer:
         """Local part: files, digests, the record's key."""
         plan = Plan(record=record, key="")
         plan.warnings += record.warnings
-        for rel in record.files:
-            path = Path(rel).expanduser()
+        for spec in record.files:
+            path = Path(spec.path).expanduser()
             if not path.is_absolute():
                 path = self.files_dir / path
             if not path.is_file():
@@ -267,7 +268,15 @@ class Importer:
                 continue
             sha, md5, size = file_digests(path)
             mimetype = mimetypes.guess_type(path.name)[0] or "application/octet-stream"
-            plan.files.append(FileInfo(path, path.name, sha, md5, size, mimetype))
+            name = spec.name or path.name
+            mimetype = mimetypes.guess_type(name)[0] or mimetype
+            plan.files.append(
+                FileInfo(path, name, sha, md5, size, mimetype, spec.description)
+            )
+        names = [f.name for f in plan.files]
+        dupes = sorted({n for n in names if names.count(n) > 1})
+        if dupes:
+            plan.errors.append(f"two files with the same name: {', '.join(dupes)}")
         plan.key = plan.files[0].sha256 if plan.files else record.metadata_key()
         return plan
 
@@ -401,7 +410,8 @@ class Importer:
             "record": plan.record.index,
             "id": plan.record.id,
             "title": (plan.record.metadata.get("dc.title") or [{}])[0].get("value"),
-            "files": [f.name for f in plan.files] or plan.record.files,
+            "files": [f.name for f in plan.files]
+            or [f.path for f in plan.record.files],
             "sha256": plan.files[0].sha256 if plan.files else None,
             "collection": plan.collection_uuid,
         }
@@ -480,6 +490,55 @@ class Importer:
             )
             raise
 
+    def _describe_files(self, path: str, plan: Plan) -> None:
+        """Descriptions of the uploaded files; the first file becomes primary."""
+        upload = (self._ws_by_path(path).get("sections") or {}).get("upload") or {}
+        files = upload.get("files") or []
+        # Uploaded files by MD5; files with the same content pair up in order.
+        by_md5: dict[str, list[tuple[int, dict[str, Any]]]] = {}
+        for i, uploaded in enumerate(files):
+            md5 = ((uploaded.get("checkSum") or {}).get("value") or "").lower()
+            by_md5.setdefault(md5, []).append((i, uploaded))
+        matched = [
+            by_md5[f.md5].pop(0) if by_md5.get(f.md5) else None for f in plan.files
+        ]
+        ops: list[dict[str, Any]] = []
+        for f, match in zip(plan.files, matched, strict=True):
+            if not f.description or match is None:
+                continue
+            i, current = match
+            have = [
+                v.get("value")
+                for v in ((current.get("metadata") or {}).get("dc.description") or [])
+            ]
+            if have == [f.description]:
+                continue
+            ops.append(
+                {
+                    "op": "add",
+                    "path": f"/sections/upload/files/{i}/metadata/dc.description",
+                    "value": [{"value": f.description}],
+                }
+            )
+        first = matched[0]
+        if (
+            len(plan.files) > 1
+            and first
+            and upload.get("primary") != first[1].get("uuid")
+        ):
+            ops.append(
+                {
+                    "op": "add",
+                    "path": "/sections/upload/primary",
+                    "value": first[1]["uuid"],
+                }
+            )
+        if ops:
+            self.client.patch(path, ops)
+
+    def _ws_by_path(self, path: str) -> dict[str, Any]:
+        return self.client.get(path) or {}
+
     def _fill_and_submit(
         self, plan: Plan, ws: dict[str, Any], ws_id: Any, item_uuid: str | None
     ) -> str:
@@ -512,6 +571,8 @@ class Importer:
                 continue
             self.report("info", f"uploading {f.name} ({_size(f.size)})")
             self.client.post_file(path, f.name, f.path.read_bytes(), f.mimetype)
+        if plan.files:
+            self._describe_files(path, plan)
         if plan.extra:
             if not item_uuid:
                 raise DSpaceError("the workspace item has no item to write metadata to")
