@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `news list|show|add|edit|pin|unpin|hide|unhide|unlist|relist|delete|export|import`:
+  the news ("Aktualności") of a dspace-iplweb repository, the Site field
+  `dspace.cms.news` (one JSON value per item), with the checks and limits of
+  the UI's editor (dspace-plain `iplweb-news/model.mjs`): title, date,
+  language, unique address made from the title, HTML size, 100 items,
+  200,000 characters in all; ids made like the UI. Unknown keys of an item
+  are kept, invalid stored values left alone; `unlisted` items are shown
+  and can be set. `export DIR` / `import DIR [--dry-run] [--delete-missing]`:
+  one `<slug>.html` file with front matter per item.
+- `texts list|show|set|clear`: the site texts (footer, bottom bar, home page
+  texts, privacy statement, end user agreement, deposit licence, robots.txt),
+  one language at a time.
+- Both change only the values concerned (`replace`/`remove` at a value's
+  index, `add` at the end), never a whole field, and say when dspace-plain's
+  cache shows the change.
+
 - A collection can be given by name (`"Artykuły"`, when unique) or path
   (`"Publikacje pracowników/Artykuły"`, the end of the path from the top
   community; `\/` for a slash in a name) wherever a handle or UUID is taken:

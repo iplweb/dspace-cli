@@ -27,6 +27,11 @@ GitHub: log in once, then run commands.
   `--accept-license` for scripts,
 - `form show`: the fields of a collection's submission form, to see where
   your records' fields will land,
+- **news and site texts of a [dspace-iplweb](https://github.com/iplweb/dspace-iplweb)
+  repository** (administrators): list, add, edit, pin, hide, delete the news
+  ("Aktualności"), export them to files for an editor and import them back;
+  show and set the footer, privacy statement, robots.txt and the other site
+  texts, one language at a time,
 - collections given by **name or path** (`"Artykuły"`,
   `"Publikacje pracowników/Artykuły"`) wherever a handle or UUID is taken.
 
@@ -75,6 +80,14 @@ before the command, or as `DSPACE_CLI_PROFILE`).
 | `license show COLLECTION` | the collection's deposit licence text and whether you accepted it with `always` |
 | `license list [--no-check]` | licences accepted with `always` (profile), and whether each text is still the one accepted |
 | `license forget [COLLECTION]...` | forget `always` acceptances: of the collections given, or all of the profile |
+| `news list [--all] [--lang L]` | news of a dspace-iplweb repository in page order; `--all`: hidden and unlisted ones too, see [News and site texts](#news-and-site-texts) |
+| `news show SLUG [--html]` | one item (its text, or `--html` its HTML source) |
+| `news add --title T [--slug S] [--date D] [--lang L] (--html TEXT\|--html-file F) [--pinned] [--hidden] [--unlisted]` | add an item |
+| `news edit SLUG [--title] [--date] [--lang] [--slug] [--html\|--html-file] [--unlisted\|--listed]` | change an item |
+| `news pin\|unpin\|hide\|unhide\|unlist\|relist SLUG`, `news delete SLUG [--yes]` | flags; delete (asks first) |
+| `news export DIR`, `news import DIR [--dry-run] [--delete-missing]` | one `<slug>.html` file with front matter per item, for editing in an editor |
+| `texts list`, `texts show TEXT [--lang L]` | the site texts (footer, privacy statement, robots.txt…) and their languages |
+| `texts set TEXT --lang L (--file F\|--text T)`, `texts clear TEXT --lang L` | set or empty a site text in one language |
 
 Examples:
 
@@ -351,6 +364,78 @@ Running the same import again:
 
 `--dry-run` reads the log (to show what would be skipped) but writes nothing,
 neither to DSpace nor to the log.
+
+## News and site texts
+
+[dspace-iplweb](https://github.com/iplweb/dspace-iplweb) (with either of its
+frontends, the Angular UI or dspace-plain) keeps the news and the texts the
+administrators edit in the UI on the DSpace *Site* object. `news` and
+`texts` edit the same values from the command line; they need a site
+administrator's login to write (reading works without one: the Site object
+is public). A stock DSpace lacks the fields; writing then stops with an
+error naming the missing field.
+
+```bash
+dspace-cli news list --all
+dspace-cli news add --title "Nowa wersja repozytorium" --lang pl --html-file nowa.html
+dspace-cli news edit nowa-wersja-repozytorium --date 2026-12-15
+dspace-cli news pin nowa-wersja-repozytorium
+dspace-cli news hide nowa-wersja-repozytorium
+dspace-cli news delete nowa-wersja-repozytorium
+
+dspace-cli news export news/          # news/<slug>.html, front matter + HTML
+$EDITOR news/*.html                   # change, or add a file without an id
+dspace-cli news import news/ --dry-run
+dspace-cli news import news/
+
+dspace-cli texts list
+dspace-cli texts show footer --lang pl > footer.pl.html
+dspace-cli texts set footer --lang pl --file footer.pl.html
+dspace-cli texts set robots --file robots.txt
+```
+
+**News** are the values of the repeatable field `dspace.cms.news`, one JSON
+object per item (`{"id", "title", "date", "html", "lang", "pinned",
+"hidden", "slug"}`, optionally `"unlisted"`), stored without a metadata
+language. SLUG is the item's address (`/news/SLUG`) or its id. `dspace-cli`
+makes the same checks as the editor of the UI, so the UI accepts what it
+writes: a title of up to 200 characters, a real `yyyy-mm-dd` date, a UI
+language code or `all`, an address of lower-case letters, digits and hyphens
+(up to 80, unique; made from the title like the UI does when `--slug` is not
+given), up to 20,000 characters of HTML, at most 100 items and about 200,000
+characters for all of them. Ids are made like the UI makes them (12
+characters a-z0-9). Keys of an item `dspace-cli` does not know are kept;
+stored values that are not valid items are left as they are.
+
+The HTML is stored as given (trimmed). The pages clean it when they show it
+(scripts, styles, frames, forms, event attributes and `javascript:` links
+are removed); `dspace-cli` warns when the text contains such markup.
+
+`--hidden`: only administrators see the item. `--unlisted` (`news unlist`):
+not in the news list and the home page block, but its page is there for
+anyone with the link.
+
+**Site texts** (`texts`): `home-header`, `home-news`, `footer`,
+`footer-bottom`, `privacy-statement`, `end-user-agreement` (`dc.rights`),
+`deposit-license` (plain text) and `robots` (plain text, one for all
+languages); the field name (`dspace.cms.footer`) works too. Each has one
+value per UI language: `texts set` and `texts clear` change the one in
+`--lang` (`--lang none`: the value without a language) and leave the others
+alone. A text set for the end user agreement does not make users accept it
+again (the UI's *End user agreement* page offers that).
+
+**How it writes**: the Site is read with all its languages, and only the
+values concerned change, by their position in the field: `replace
+/metadata/F/i`, `add /metadata/F/-`, `remove /metadata/F/i` (an import sends
+all its changes in one request). A `replace` of the whole field is never
+sent: DSpace 10 keeps only one value of it.
+
+**When the pages show it**: dspace-plain keeps the Site object in its cache:
+its pages show a change within about 6 minutes (`SHARED_TTL_MS`, 5 min, plus
+`CACHE_TTL_MS`, 60 s, by default), or at once after a restart of the
+frontend. (A change saved in its own admin pages shows at once.) The Angular
+UI shows it at the next page load; pages cached for search engine bots
+follow within a day.
 
 ## Why not dspace-rest-client
 

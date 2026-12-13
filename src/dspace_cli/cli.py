@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import dataclasses
 import getpass
 import json
 import subprocess
 import sys
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,7 +18,7 @@ from rich.markup import escape
 from rich.table import Table
 from rich.tree import Tree
 
-from . import __version__
+from . import __version__, cms
 from .client import DSpaceClient, discover_rest, parse_object_id
 from .config import Config, Profile, StoredToken
 from .errors import (
@@ -1291,6 +1292,732 @@ def form_show(app: App, collection: str, no_values: bool, as_json: bool) -> None
         "on them unless --force-metadata writes them to the item directly. "
         f"Never imported: {', '.join(sorted(PROTECTED))}.[/]"
     )
+
+
+# --- news -------------------------------------------------------------------
+
+
+@cli.group(context_settings=CONTEXT)
+def news() -> None:
+    """News ("Aktualności") of a dspace-iplweb repository.
+
+    The items are values of the Site field dspace.cms.news (dspace-iplweb,
+    dspace-plain's iplweb-news plugin): one JSON object per item. Writes need
+    a site administrator's login and change only the values concerned; the
+    checks and limits are those of the UI's editor, so the UI accepts what is
+    written here.
+    """
+
+
+def _read_html(html: str | None, html_file: Any) -> str | None:
+    if html is not None and html_file is not None:
+        raise UsageError("give --html or --html-file, not both")
+    if html_file is not None:
+        try:
+            html = html_file.read()
+        except UnicodeDecodeError as exc:
+            raise UsageError(f"{html_file.name}: not UTF-8 text ({exc})") from None
+    return None if html is None else cms.js_trim(html.replace("\r\n", "\n"))
+
+
+def _news_lang(lang: str | None) -> str | None:
+    if lang is None:
+        return None
+    return "" if lang in ("", "all") else lang
+
+
+def _warn_unsafe(what: str, html: str) -> None:
+    found = cms.unsafe_markup(html)
+    if found:
+        err.print(
+            f"[yellow]Warning:[/] {escape(what)} contains "
+            f"{escape(', '.join(found))}: the pages remove it when they show the "
+            "text (scripts, styles, frames, forms, event attributes, javascript: "
+            "links are never shown)."
+        )
+
+
+def _cache_note() -> None:
+    err.print(f"[dim]{escape(cms.PLAIN_CACHE_NOTE)}[/]")
+
+
+def _write_news(
+    client: DSpaceClient,
+    site: dict[str, Any],
+    current: cms.News,
+    items: list[cms.NewsItem],
+) -> int:
+    """Check and write the new item list; the number of operations sent."""
+    cms.check_items(current, items)
+    ops = cms.news_operations(current, items)
+    if ops:
+        cms.patch_site(client, site, ops)
+    return len(ops)
+
+
+def _news_row(item: cms.NewsItem) -> dict[str, Any]:
+    return item.as_dict() | {"text": cms.html_to_text(item.html)}
+
+
+def _flags(item: cms.NewsItem) -> str:
+    return ", ".join(
+        f
+        for f, on in (
+            ("pinned", item.pinned),
+            ("hidden", item.hidden),
+            ("unlisted", item.unlisted),
+        )
+        if on
+    )
+
+
+@news.command("list")
+@click.option("--all", "show_all", is_flag=True, help="Hidden and unlisted items too.")
+@click.option(
+    "--lang",
+    metavar="LANG",
+    help="Only what visitors of this UI language see (items in LANG and for "
+    "all languages).",
+)
+@json_option
+@profile_option
+@pass_app
+def news_list(app: App, show_all: bool, lang: str | None, as_json: bool) -> None:
+    """List the news, in page order (pinned first, then newest).
+
+    Without --all, hidden and unlisted items are left out (as visitors see
+    the list on /news).
+
+    \b
+    Examples:
+      dspace-cli news list --all
+      dspace-cli news list --lang pl --json | jq -r '.[].slug'
+    """
+    with app.client() as client:
+        current = cms.load_news(cms.load_site(client))
+    items = cms.sort_news(current.items)
+    if not show_all:
+        items = [i for i in items if not i.hidden and not i.unlisted]
+    if lang is not None:
+        lang = _news_lang(lang)
+        items = [i for i in items if i.lang in ("", lang)]
+    if as_json:
+        print_json([i.as_dict() for i in items])
+        return
+    if items:
+        table = Table(box=None, pad_edge=False)
+        for col in ("slug", "title", "date", "lang", "flags"):
+            table.add_column(col)
+        for i in items:
+            table.add_row(i.slug, escape(i.title), i.date, i.lang or "all", _flags(i))
+        out.print(table)
+    else:
+        err.print("No news items.")
+    hidden = sum(1 for i in current.items if i.hidden)
+    unlisted = sum(1 for i in current.items if i.unlisted)
+    left = ", ".join(
+        f"{n} {what}" for n, what in ((hidden, "hidden"), (unlisted, "unlisted")) if n
+    )
+    err.print(
+        f"[dim]{len(current.items)} of at most {cms.LIMIT_ITEMS} items"
+        + (f" ({left})" if left else "")
+        + f", {round(current.size() * 100 / cms.LIMIT_TOTAL)}% of the space.[/]"
+    )
+    if current.invalid:
+        err.print(
+            f"[yellow]{len(current.invalid)} stored value(s) of {cms.NEWS_FIELD} "
+            "are not valid news items (left as they are).[/]"
+        )
+
+
+@news.command("show")
+@click.argument("ref", metavar="SLUG")
+@click.option("--html", "raw_html", is_flag=True, help="Print the HTML source.")
+@json_option
+@profile_option
+@pass_app
+def news_show(app: App, ref: str, raw_html: bool, as_json: bool) -> None:
+    """Show one news item (SLUG: its address, or its id).
+
+    \b
+    Examples:
+      dspace-cli news show new-version-of-the-repository
+      dspace-cli news show new-version-of-the-repository --html > item.html
+    """
+    with app.client() as client:
+        item = cms.load_news(cms.load_site(client)).find(ref)
+        url = f"{app.profile().url}/news/{item.slug}"
+    if as_json:
+        print_json(_news_row(item) | {"url": url})
+        return
+    if raw_html:
+        click.echo(item.html)
+        return
+    out.print(f"[bold]{escape(item.title)}[/]")
+    out.print(
+        f"{item.date}  {item.lang or 'all languages'}"
+        + (f"  {_flags(item)}" if _flags(item) else "")
+        + f"  [dim]id {item.id}[/]"
+    )
+    out.print(escape(url))
+    out.print()
+    out.print(escape(cms.html_to_text(item.html)))
+
+
+html_options = [
+    click.option("--html", "html", metavar="TEXT", help="The text, as HTML."),
+    click.option(
+        "--html-file",
+        type=click.File("r", encoding="utf-8"),
+        metavar="FILE",
+        help="Read the HTML text from FILE (- for standard input).",
+    ),
+]
+
+
+def with_html_options(f: Any) -> Any:
+    for option in reversed(html_options):
+        f = option(f)
+    return f
+
+
+@news.command("add")
+@click.option("--title", required=True, help=f"Up to {cms.LIMIT_TITLE} characters.")
+@click.option(
+    "--slug",
+    help="Address: /news/SLUG (default: made from the title, unique).",
+)
+@click.option("--date", "date_", metavar="YYYY-MM-DD", help="Default: today.")
+@click.option(
+    "--lang",
+    default="",
+    metavar="LANG",
+    help="UI language that shows the item (pl, en); default: all languages.",
+)
+@with_html_options
+@click.option("--pinned", is_flag=True, help="Show before the others.")
+@click.option("--hidden", is_flag=True, help="Only administrators see it.")
+@click.option(
+    "--unlisted",
+    is_flag=True,
+    help="Not in the news list and the home page block; its page is there.",
+)
+@profile_option
+@pass_app
+def news_add(
+    app: App,
+    title: str,
+    slug: str | None,
+    date_: str | None,
+    lang: str,
+    html: str | None,
+    html_file: Any,
+    pinned: bool,
+    hidden: bool,
+    unlisted: bool,
+) -> None:
+    """Add a news item.
+
+    \b
+    Examples:
+      dspace-cli news add --title "Nowa wersja repozytorium" --lang pl \\
+          --html-file nowa-wersja.html
+      dspace-cli news add --title "Break on Friday" --html "<p>…</p>" --hidden
+    """
+    text = _read_html(html, html_file)
+    if text is None:
+        raise UsageError("give the text: --html TEXT or --html-file FILE")
+    with app.client(require_login=True) as client:
+        site = cms.load_site(client)
+        current = cms.load_news(site)
+        taken = [i.slug for i in current.items]
+        item = cms.NewsItem(
+            id=cms.new_id(),
+            title=cms.js_trim(title),
+            date=date_ or date.today().isoformat(),
+            html=text,
+            lang=_news_lang(lang) or "",
+            pinned=pinned,
+            hidden=hidden,
+            unlisted=True if unlisted else None,
+            slug=slug if slug is not None else cms.unique_slug(title, taken),
+        )
+        _warn_unsafe("the text", item.html)
+        _write_news(client, site, current, [*current.items, item])
+        url = f"{app.profile().url}/news/{item.slug}"
+    err.print(f"Added {escape(item.title)} [dim](id {item.id})[/]: {escape(url)}")
+    _cache_note()
+
+
+@news.command("edit")
+@click.argument("ref", metavar="SLUG")
+@click.option("--title")
+@click.option("--date", "date_", metavar="YYYY-MM-DD")
+@click.option("--lang", metavar="LANG", help="A UI language, or 'all'.")
+@click.option(
+    "--slug", help="New address (links shared with the old one stop working)."
+)
+@with_html_options
+@click.option(
+    "--unlisted/--listed",
+    default=None,
+    help="Leave out of / put back into the news list and the home page block.",
+)
+@profile_option
+@pass_app
+def news_edit(
+    app: App,
+    ref: str,
+    title: str | None,
+    date_: str | None,
+    lang: str | None,
+    slug: str | None,
+    html: str | None,
+    html_file: Any,
+    unlisted: bool | None,
+) -> None:
+    """Change a news item (SLUG: its address, or its id).
+
+    Only the options given change. The address does not follow a new title.
+
+    \b
+    Examples:
+      dspace-cli news edit nowa-wersja --html-file nowa-wersja.html
+      dspace-cli news edit nowa-wersja --date 2026-12-15 --lang all
+    """
+    text = _read_html(html, html_file)
+    changes: dict[str, Any] = {
+        k: v
+        for k, v in {
+            "title": cms.js_trim(title) if title is not None else None,
+            "date": date_,
+            "lang": _news_lang(lang),
+            "slug": slug,
+            "html": text,
+            "unlisted": unlisted,
+        }.items()
+        if v is not None
+    }
+    if not changes:
+        raise UsageError(
+            "nothing to change: give --title, --date, --lang, --slug, --html, "
+            "--html-file or --unlisted/--listed"
+        )
+    if text is not None:
+        _warn_unsafe("the text", text)
+    _change_news(app, ref, changes, "Saved")
+
+
+def _change_news(app: App, ref: str, changes: dict[str, Any], done: str) -> None:
+    with app.client(require_login=True) as client:
+        site = cms.load_site(client)
+        current = cms.load_news(site)
+        old = current.find(ref)
+        new = dataclasses.replace(old, **changes)
+        items = [new if i is old else i for i in current.items]
+        sent = _write_news(client, site, current, items)
+    if not sent:
+        err.print(f"{escape(new.title)}: nothing changed.")
+        return
+    err.print(f"{done}: {escape(new.title)} [dim]({new.slug})[/]")
+    _cache_note()
+
+
+def _flag_command(name: str, changes: dict[str, bool], done: str, doc: str) -> None:
+    @news.command(name, help=doc + "\n\nSLUG: the item's address, or its id.")
+    @click.argument("ref", metavar="SLUG")
+    @profile_option
+    @pass_app
+    def command(app: App, ref: str) -> None:
+        _change_news(app, ref, changes, done)
+
+
+_flag_command("pin", {"pinned": True}, "Pinned", "Pin a news item (shown first).")
+_flag_command("unpin", {"pinned": False}, "Unpinned", "Unpin a news item.")
+_flag_command(
+    "hide",
+    {"hidden": True},
+    "Hidden",
+    "Hide a news item (kept; only administrators see it).",
+)
+_flag_command("unhide", {"hidden": False}, "Shown", "Show a hidden news item again.")
+_flag_command(
+    "unlist",
+    {"unlisted": True},
+    "Unlisted",
+    "Leave a news item out of the news list and the home page block (its "
+    "page stays at /news/SLUG).",
+)
+_flag_command(
+    "relist",
+    {"unlisted": False},
+    "Listed",
+    "Put an unlisted news item back into the news list.",
+)
+
+
+@news.command("delete")
+@click.argument("ref", metavar="SLUG")
+@click.option("-y", "--yes", is_flag=True, help="Do not ask.")
+@profile_option
+@pass_app
+def news_delete(app: App, ref: str, yes: bool) -> None:
+    """Delete a news item (SLUG: its address, or its id)."""
+    with app.client(require_login=True) as client:
+        site = cms.load_site(client)
+        current = cms.load_news(site)
+        item = current.find(ref)
+        if not yes:
+            if not stdin_is_tty():
+                raise UsageError(
+                    f"delete {item.title!r}? No terminal to ask on: add --yes"
+                )
+            click.confirm(
+                f"Delete the news item {item.title!r} ({item.date})?", abort=True
+            )
+        _write_news(client, site, current, [i for i in current.items if i is not item])
+    err.print(f"Deleted {escape(item.title)}.")
+    _cache_note()
+
+
+@news.command("export")
+@click.argument(
+    "directory", type=click.Path(file_okay=False, path_type=Path), metavar="DIR"
+)
+@profile_option
+@pass_app
+def news_export(app: App, directory: Path) -> None:
+    """Write every news item to DIR/<slug>.html, for editing in an editor.
+
+    Each file starts with front matter (id, title, date, lang, pinned,
+    hidden, unlisted, slug; strings in JSON quotes), then the HTML text. Change the
+    files, add new ones (without an id), then `news import DIR`.
+
+    \b
+    Example:
+      dspace-cli news export news/
+      $EDITOR news/*.html
+      dspace-cli news import news/ --dry-run
+      dspace-cli news import news/
+    """
+    with app.client() as client:
+        current = cms.load_news(cms.load_site(client))
+    directory.mkdir(parents=True, exist_ok=True)
+    for item in cms.sort_news(current.items):
+        (directory / f"{item.slug}.html").write_text(
+            cms.to_front_matter(item), encoding="utf-8"
+        )
+    err.print(f"Wrote {len(current.items)} news item(s) to {escape(str(directory))}.")
+    if current.invalid:
+        err.print(
+            f"[yellow]{len(current.invalid)} stored value(s) are not valid news "
+            "items: not exported (and left as they are by import).[/]"
+        )
+
+
+@news.command("import")
+@click.argument(
+    "directory",
+    type=click.Path(exists=True, file_okay=False, path_type=Path),
+    metavar="DIR",
+)
+@click.option("--dry-run", is_flag=True, help="Show the changes, write nothing.")
+@click.option(
+    "--delete-missing",
+    is_flag=True,
+    help="Delete stored items that have no file in DIR (asks first).",
+)
+@click.option("-y", "--yes", is_flag=True, help="Do not ask before deleting.")
+@profile_option
+@pass_app
+def news_import(
+    app: App, directory: Path, dry_run: bool, delete_missing: bool, yes: bool
+) -> None:
+    """Write the news files of DIR (as `news export` makes them) back.
+
+    A file with the id of a stored item changes that item (only when its
+    content differs); a file without an id (or with an unknown one) is a new
+    item: its address is the slug of the front matter, else the file name.
+    Stored items without a file are kept, unless --delete-missing. Every
+    change is checked first and all are written in one request.
+    """
+    files = sorted(directory.glob("*.html"))
+    if not files:
+        raise UsageError(f"no *.html files in {directory}")
+    with app.client(require_login=not dry_run) as client:
+        site = cms.load_site(client)
+        current = cms.load_news(site)
+        by_id = {i.id: i for i in current.items}
+        items = list(current.items)
+        seen: set[str] = set()
+        report: list[tuple[str, str]] = []
+        for path in files:
+            try:
+                fields = cms.from_front_matter(path.read_text("utf-8"), path.name)
+            except UnicodeDecodeError as exc:
+                raise UsageError(f"{path.name}: not UTF-8 text ({exc})") from None
+            fid = fields.pop("id", "") or ""
+            if "lang" in fields:
+                fields["lang"] = _news_lang(fields["lang"]) or ""
+            if "title" in fields:
+                fields["title"] = cms.js_trim(fields["title"])
+            if fid in seen:
+                raise UsageError(f"{path.name}: the id {fid!r} is in another file too")
+            old = by_id.get(fid)
+            if old is not None:
+                seen.add(fid)
+                new = dataclasses.replace(old, **fields)
+                if new != old:
+                    items[items.index(old)] = new
+                    report.append(("changed", new.slug))
+                continue
+            taken = [i.slug for i in items]
+            slug = fields.pop("slug", "") or cms.unique_slug(path.stem, taken)
+            item = cms.NewsItem(
+                id=fid or cms.new_id(),
+                title=fields.get("title", ""),
+                date=fields.get("date") or date.today().isoformat(),
+                html=fields.get("html", ""),
+                lang=_news_lang(fields.get("lang", "")) or "",
+                pinned=fields.get("pinned", False),
+                hidden=fields.get("hidden", False),
+                unlisted=fields.get("unlisted"),
+                slug=slug,
+            )
+            seen.add(item.id)
+            items.append(item)
+            report.append(("new", item.slug))
+        missing = [i for i in current.items if i.id not in seen]
+        if delete_missing and missing:
+            items = [i for i in items if i.id in seen]
+            report.extend(("deleted", i.slug) for i in missing)
+        for item in items:
+            if item.id not in by_id or by_id[item.id] != item:
+                _warn_unsafe(item.slug, item.html)
+        cms.check_items(current, items)
+        for what, slug in report:
+            out.print(f"{what:8} {slug}")
+        if missing and not delete_missing:
+            err.print(
+                f"[dim]{len(missing)} stored item(s) have no file and are kept: "
+                + escape(", ".join(i.slug for i in missing))
+                + "[/]"
+            )
+        if not report:
+            err.print("Nothing to change.")
+            return
+        if dry_run:
+            err.print("[dim]Dry run: nothing written.[/]")
+            return
+        if delete_missing and missing and not yes:
+            if not stdin_is_tty():
+                raise UsageError(
+                    f"{len(missing)} item(s) would be deleted; no terminal to ask "
+                    "on: add --yes"
+                )
+            click.confirm(f"Delete {len(missing)} news item(s)?", abort=True)
+        _write_news(client, site, current, items)
+    err.print(f"Saved {len(report)} change(s).")
+    _cache_note()
+
+
+# --- site texts --------------------------------------------------------------
+
+
+@cli.group("texts", context_settings=CONTEXT)
+def texts() -> None:
+    """Site texts of a dspace-iplweb repository (footer, privacy statement…).
+
+    The texts the administrators edit in the UI under "Site texts": values of
+    Site fields (dspace.cms.*, dc.rights), one per UI language; robots.txt
+    one for all languages. TEXT is a short name (footer) or the field
+    (dspace.cms.footer); `texts list` shows them all.
+    """
+
+
+def _lang_value(lang: str | None) -> str | None:
+    """--lang: a language code; 'none' = the value without a language."""
+    return None if lang in (None, "", "none") else lang
+
+
+def _text_rows(site: dict[str, Any], t: cms.SiteText) -> list[dict[str, Any]]:
+    return [
+        {"language": v["language"], "value": v["value"]}
+        for v in cms.text_values(site, t.key)
+        if v["value"].strip()
+    ]
+
+
+@texts.command("list")
+@json_option
+@profile_option
+@pass_app
+def texts_list(app: App, as_json: bool) -> None:
+    """The site texts, where they are shown and which languages are filled."""
+    with app.client() as client:
+        site = cms.load_site(client)
+    rows = [
+        {
+            "name": t.name,
+            "field": t.key,
+            "label": t.label,
+            "format": t.format,
+            "shown": t.shown,
+            "single": t.single,
+            "languages": [v["language"] or "" for v in _text_rows(site, t)],
+        }
+        for t in cms.SITE_TEXTS
+    ]
+    if as_json:
+        print_json(rows)
+        return
+    table = Table(box=None, pad_edge=False)
+    for col in ("name", "text", "field", "filled", "shown"):
+        table.add_column(col)
+    for r in rows:
+        filled = ", ".join(
+            lang or ("all" if r["single"] else "no language") for lang in r["languages"]
+        )
+        table.add_row(
+            r["name"], r["label"], r["field"], filled or "[dim]empty[/]", r["shown"]
+        )
+    out.print(table)
+
+
+@texts.command("show")
+@click.argument("name", metavar="TEXT")
+@click.option(
+    "--lang", metavar="LANG", help="Only this language ('none': without one)."
+)
+@json_option
+@profile_option
+@pass_app
+def texts_show(app: App, name: str, lang: str | None, as_json: bool) -> None:
+    """Print a site text as stored (HTML or plain text).
+
+    \b
+    Examples:
+      dspace-cli texts show footer --lang pl > footer.pl.html
+      dspace-cli texts show robots
+    """
+    t = cms.site_text(name)
+    with app.client() as client:
+        site = cms.load_site(client)
+    rows = _text_rows(site, t)
+    if lang is not None and not t.single:
+        rows = [r for r in rows if (r["language"] or None) == _lang_value(lang)]
+    if t.single:
+        rows = rows[:1]
+    if as_json:
+        print_json({"name": t.name, "field": t.key, "values": rows})
+        return
+    if not rows:
+        err.print(
+            f"{t.label}: empty" + (f" in {lang}" if lang and not t.single else "")
+        )
+        return
+    if len(rows) == 1:
+        click.echo(rows[0]["value"])
+        return
+    for r in rows:
+        err.print(f"[bold]--- {escape(r['language'] or 'no language')}[/]")
+        click.echo(r["value"])
+
+
+@texts.command("set")
+@click.argument("name", metavar="TEXT")
+@click.option(
+    "--lang",
+    metavar="LANG",
+    help="UI language of the text (pl, en; 'none': without a language). "
+    "Required, except for robots.",
+)
+@click.option("--text", "value", metavar="TEXT", help="The new text.")
+@click.option(
+    "--file",
+    "file",
+    type=click.File("r", encoding="utf-8"),
+    metavar="FILE",
+    help="Read the new text from FILE (- for standard input).",
+)
+@profile_option
+@pass_app
+def texts_set(
+    app: App, name: str, lang: str | None, value: str | None, file: Any
+) -> None:
+    """Set a site text in one language; the other languages are kept.
+
+    \b
+    Examples:
+      dspace-cli texts set footer --lang pl --file footer.pl.html
+      dspace-cli texts set robots --file robots.txt
+    """
+    t = cms.site_text(name)
+    if t.single:
+        lang = None
+    elif lang is None:
+        raise UsageError(f"{t.name} has one text per UI language: give --lang")
+    if (value is None) == (file is None):
+        raise UsageError("give the text: --text TEXT or --file FILE (not both)")
+    if file is not None:
+        try:
+            value = file.read()
+        except UnicodeDecodeError as exc:
+            raise UsageError(f"{file.name}: not UTF-8 text ({exc})") from None
+    text = (value or "").replace("\r\n", "\n")
+    text = text.strip() if t.format == "html" or t.single else text
+    if not text.strip():
+        raise UsageError("the text is empty", hint=f"dspace-cli texts clear {t.name}")
+    if t.format == "html":
+        _warn_unsafe(t.label, text)
+    with app.client(require_login=True) as client:
+        site = cms.load_site(client)
+        ops = cms.text_operations(site, t, _lang_value(lang), text)
+        cms.patch_site(client, site, ops)
+    err.print(f"Saved {escape(t.label)}" + (f" ({escape(lang)})" if lang else "") + ".")
+    if t.key == "dc.rights":
+        err.print(
+            "[dim]Users who accepted the end user agreement are not asked to "
+            "accept it again (the UI's End user agreement page offers that).[/]"
+        )
+    _cache_note()
+
+
+@texts.command("clear")
+@click.argument("name", metavar="TEXT")
+@click.option("--lang", metavar="LANG", help="Language to clear ('none': without one).")
+@click.option("-y", "--yes", is_flag=True, help="Do not ask.")
+@profile_option
+@pass_app
+def texts_clear(app: App, name: str, lang: str | None, yes: bool) -> None:
+    """Empty a site text in one language (the page then shows its fallback).
+
+    \b
+    Example:
+      dspace-cli texts clear home-header --lang en
+    """
+    t = cms.site_text(name)
+    if t.single:
+        lang = None
+    elif lang is None:
+        raise UsageError(f"{t.name} has one text per UI language: give --lang")
+    with app.client(require_login=True) as client:
+        site = cms.load_site(client)
+        ops = cms.text_operations(site, t, _lang_value(lang), None)
+        if not ops:
+            err.print(f"{t.label}: already empty.")
+            return
+        if not yes:
+            if not stdin_is_tty():
+                raise UsageError("no terminal to ask on: add --yes")
+            click.confirm(
+                f"Clear {t.label}" + (f" ({lang})" if lang else "") + "?", abort=True
+            )
+        cms.patch_site(client, site, ops)
+    err.print(
+        f"Cleared {escape(t.label)}" + (f" ({escape(lang)})" if lang else "") + "."
+    )
+    _cache_note()
 
 
 def main() -> None:

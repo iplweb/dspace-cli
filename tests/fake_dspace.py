@@ -25,6 +25,7 @@ PASSWORD = "s3cret"
 COLL = "c197ca47-2191-4559-a18e-d2ad0e732be1"
 COLL2 = "b5b49df1-2e55-482c-b4d8-93762f538b1e"
 COMM = "8806e242-66a6-4476-81b9-f8fa25b75dc6"
+SITE = "5f1c0d7e-3b39-4f5e-9b8e-2a4c6d8e0f11"
 
 
 def make_jwt(exp: float) -> str:
@@ -204,6 +205,23 @@ class FakeDSpace:
         self.default_license = DEFAULT_LICENSE
         # Collections whose submission has no licence step.
         self.no_license_step: set[str] = set()
+        # The Site object: field -> [{"value", "language"}], and the fields of
+        # the metadata registry (dspace-iplweb's dspace.cms.* included).
+        self.site_metadata: dict[str, list[dict[str, Any]]] = {}
+        self.registry = {
+            "dc.title",
+            "dc.rights",
+            "dspace.cms.news",
+            "dspace.cms.footer",
+            "dspace.cms.footer-bottom",
+            "dspace.cms.home-header",
+            "dspace.cms.home-news",
+            "dspace.cms.privacy-statement",
+            "dspace.cms.deposit-license",
+            "dspace.cms.robots",
+        }
+        self.site_admin = True
+        self.site_patches: list[list[dict[str, Any]]] = []
 
     # --- plumbing -----------------------------------------------------------
 
@@ -320,6 +338,20 @@ class FakeDSpace:
             return self._resp(
                 200, page("collections", [self._coll(COLL), self._coll(COLL2)])
             )
+        if path == "/core/sites":
+            return self._resp(200, page("sites", [self._site()]))
+        if path == f"/core/sites/{SITE}":
+            if method == "PATCH":
+                if not self._authed(request):
+                    return self._resp(401, {"message": "Authentication is required"})
+                if not self.site_admin:
+                    return self._resp(403, {"message": "Access is denied"})
+                return self._patch_site(json.loads(request.content))
+            return self._resp(200, self._site(q.get("projection")))
+        if path == "/core/metadatafields/search/byFieldName":
+            name = q.get("exactName")
+            found = [{"id": 1, "element": name}] if name in self.registry else []
+            return self._resp(200, page("metadatafields", found))
         m = re.fullmatch(r"/core/collections/([0-9a-f-]{36})/license", path)
         if m:
             if m.group(1) not in (COLL, COLL2):
@@ -440,6 +472,66 @@ class FakeDSpace:
         return self._resp(500, {"message": f"fake DSpace: no route {method} {path}"})
 
     # --- objects ------------------------------------------------------------
+
+    def _site(self, projection: str | None = None) -> dict[str, Any]:
+        md = {
+            k: [
+                {**v, "place": i, "authority": None, "confidence": -1}
+                for i, v in enumerate(vals)
+                # Without allLanguages DSpace leaves out values in other languages
+                if projection == "allLanguages" or v.get("language") in (None, "en")
+            ]
+            for k, vals in self.site_metadata.items()
+            if vals
+        }
+        return {"uuid": SITE, "name": "Repo", "type": "site", "metadata": md}
+
+    def _patch_site(self, ops: list[dict[str, Any]]) -> httpx.Response:
+        """DSpaceObjectMetadata{Add,Remove,Replace}Operation, on a copy."""
+        self.site_patches.append(ops)
+        md = {k: list(v) for k, v in self.site_metadata.items()}
+        for op in ops:
+            parts = op["path"].split("/")  # "", "metadata", field[, index]
+            name = parts[2]
+            index = parts[3] if len(parts) > 3 else None
+            if name not in self.registry:
+                return self._resp(422, {"message": f"Unknown field {name}"})
+            vals = md.setdefault(name, [])
+            if op["op"] == "add":
+                v = op["value"]
+                value = {"value": v["value"], "language": v.get("language")}
+                # DSpace: "-" appends; anything else inserts at the front.
+                if index == "-":
+                    vals.append(value)
+                else:
+                    vals.insert(0, value)
+            elif op["op"] == "remove":
+                if index is None:
+                    vals.clear()
+                elif not (0 <= int(index) < len(vals)):
+                    return self._resp(422, {"message": "no value at that index"})
+                else:
+                    del vals[int(index)]
+            elif op["op"] == "replace":
+                v = op["value"]
+                if index is None:
+                    # A whole field: DSpace 10 keeps a single value.
+                    first = v[0] if isinstance(v, list) else v
+                    vals[:] = [{"value": first["value"], "language": None}]
+                elif not (0 <= int(index) < len(vals)):
+                    return self._resp(422, {"message": "no value at that index"})
+                else:
+                    vals[int(index)] = {
+                        "value": v["value"],
+                        "language": v.get("language"),
+                    }
+            else:
+                return self._resp(422, {"message": f"op {op['op']}"})
+        self.site_metadata = md
+        return self._resp(200, self._site("allLanguages"))
+
+    def news_values(self) -> list[dict[str, Any]]:
+        return [json.loads(v["value"]) for v in self.site_metadata["dspace.cms.news"]]
 
     def _coll(self, uuid: str) -> dict[str, Any]:
         name, handle = (
