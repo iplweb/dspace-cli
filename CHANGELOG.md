@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0 — 2026-12-13
+
 - `news list|show|add|edit|pin|unpin|hide|unhide|unlist|relist|delete|export|import`:
   the news ("Aktualności") of a dspace-iplweb repository, the Site field
   `dspace.cms.news` (one JSON value per item), with the checks and limits of
