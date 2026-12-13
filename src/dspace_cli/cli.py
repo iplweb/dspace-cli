@@ -32,6 +32,7 @@ from .forms import FieldSpec, load_form_spec, vocabulary_entries
 from .importer import ALWAYS, NO, PROTECTED, YES, Importer, ImportLog, LicenseRequest
 from .licenses import LicenseStore, fetch_license
 from .records import load_records
+from .tree import CONTAINER, Resolver, is_id
 
 CONTEXT = {"help_option_names": ["-h", "--help"], "max_content_width": 100}
 EXIT_INTERRUPTED = 130
@@ -183,8 +184,8 @@ def stdin_is_tty() -> bool:
 
 
 def resolve_collection(client: DSpaceClient, ref: str) -> dict[str, Any]:
-    """The collection object given as a handle, UUID or URL."""
-    uuid = client.resolve(ref)
+    """The collection given as a UUID, handle, URL, name or path."""
+    uuid = Resolver(client).resolve(ref)
     try:
         coll = client.get(f"core/collections/{uuid}") or {}
     except NotFound:
@@ -626,7 +627,9 @@ def items() -> None:
 @items.command("search")
 @click.argument("query", required=False, default="*")
 @click.option(
-    "--scope", metavar="HANDLE|UUID", help="Only in this community or collection."
+    "--scope",
+    metavar="COLLECTION",
+    help="Only in this community or collection (handle, UUID, URL, name or path).",
 )
 @click.option("-n", "--size", default=20, show_default=True, help="Results per page.")
 @click.option("--page", default=1, show_default=True, help="Page number.")
@@ -658,7 +661,7 @@ def items_search(
             "size": size,
         }
         if scope:
-            params["scope"] = client.resolve(scope)
+            params["scope"] = Resolver(client).resolve(scope, CONTAINER)
         if sort:
             params["sort"] = sort
         data = client.get("discover/search/objects", params) or {}
@@ -810,7 +813,9 @@ LEVEL_STYLE = {"ok": "green", "warn": "yellow", "error": "red", "info": "dim"}
     "(default: that of RECORDS).",
 )
 @click.option(
-    "--collection", metavar="HANDLE|UUID", help="Collection for records that name none."
+    "--collection",
+    metavar="COLLECTION",
+    help="Collection for records that name none (handle, UUID, URL, name or path).",
 )
 @click.option("--dry-run", is_flag=True, help="Check everything, write nothing.")
 @click.option(
@@ -870,6 +875,7 @@ def import_(
     Examples:
       dspace-cli import records.json --files-dir pdf/ --dry-run
       dspace-cli import records.json --files-dir pdf/ --collection 123456789/7
+      dspace-cli import records.json --files-dir pdf/ --collection Artykuły
       dspace-cli import records.json --files-dir pdf/ --workspace --log run1.jsonl
       dspace-cli import records.json --files-dir pdf/ --accept-license
     """
@@ -1059,7 +1065,7 @@ def license_list(app: App, no_check: bool, as_json: bool) -> None:
 @profile_option
 @pass_app
 def license_show(app: App, collection: str, as_json: bool) -> None:
-    """Show the deposit licence of COLLECTION (handle, UUID or URL)."""
+    """Show the deposit licence of COLLECTION (handle, UUID, URL, name or path)."""
     with app.client() as client:
         coll = resolve_collection(client, collection)
         lic = fetch_license(client, coll["uuid"])
@@ -1105,7 +1111,10 @@ def license_show(app: App, collection: str, as_json: bool) -> None:
 @profile_option
 @pass_app
 def license_forget(app: App, collections: tuple[str, ...]) -> None:
-    """Forget 'always' acceptances: of COLLECTION (handle, UUID or URL), or all.
+    """Forget 'always' acceptances: of COLLECTION, or all.
+
+    COLLECTION is a handle, UUID or URL, or a collection name or path (looked
+    up in the repository).
 
     Without COLLECTION, every acceptance of the profile is forgotten. The next
     import asks again.
@@ -1126,7 +1135,11 @@ def license_forget(app: App, collections: tuple[str, ...]) -> None:
         return
     missing = []
     for ref in collections:
-        _, ident = parse_object_id(ref)
+        if is_id(ref):
+            _, ident = parse_object_id(ref)
+        else:
+            with app.client() as client:
+                ident = Resolver(client).resolve(ref)
         dropped = store.forget(profile, ident)
         if dropped:
             err.print(f"Forgot the licence acceptance of {escape(ref)}.")
@@ -1190,7 +1203,11 @@ def _values_text(r: dict[str, Any]) -> str:
 @profile_option
 @pass_app
 def form_show(app: App, collection: str, no_values: bool, as_json: bool) -> None:
-    """Show the submission form of COLLECTION (handle, UUID or URL).
+    """Show the submission form of COLLECTION.
+
+    COLLECTION is a handle, UUID or URL, or the collection's name ("Artykuły")
+    or path ("Publikacje pracowników/Artykuły": the end of the path from the
+    top community is enough; a slash in a name is written \\/).
 
     The sections (steps) of the collection's submission and the fields of its
     forms: metadata key, label, required, repeatable, input type, value list
@@ -1202,6 +1219,7 @@ def form_show(app: App, collection: str, no_values: bool, as_json: bool) -> None
     \b
     Examples:
       dspace-cli form show 123456789/7
+      dspace-cli form show "Publikacje pracowników/Artykuły"
       dspace-cli form show 123456789/7 --json | jq -r '.sections[].fields[].metadata'
     """
     with app.client(require_login=True) as client:
