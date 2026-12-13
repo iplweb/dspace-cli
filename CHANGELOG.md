@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `import`: a record's `file`/`files` entry can be an object
+  `{"path": …, "name": …, "description": …}` besides a path. `name` is the
+  file's name in DSpace (default: that of the local file; the mimetype is
+  guessed from it), `description` its `dc.description`, set with a `PATCH`
+  of the workspace item's upload section after the upload. With several
+  files the first becomes the item's primary file. Two files of a record
+  with the same name are an error; unknown keys, empty values and a slash in
+  `name` are rejected. The dry run, messages and the log show the names in
+  DSpace.
+
 ## 0.2.0 — 2026-12-13
 
 - `news list|show|add|edit|pin|unpin|hide|unhide|unlist|relist|delete|export|import`:

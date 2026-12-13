@@ -6,7 +6,10 @@ are metadata fields (``dc.title``, ``dc.contributor.author`` — a trailing
 ``[]`` is ignored) and whose other keys are:
 
 - ``file``: path of the file to upload, relative to ``--files-dir`` (or a list
-  of paths; ``files`` is accepted too);
+  of paths; ``files`` is accepted too). An entry can also be an object
+  ``{"path": …, "name": …, "description": …}``: ``name`` is the file name in
+  DSpace (default: that of the path), ``description`` its description; the
+  first file is the item's primary file;
 - ``collection``: handle, UUID, URL, name or path of the target collection (else
   ``--collection``);
 - ``id``: your own identifier of the record, shown in messages and the log;
@@ -36,18 +39,25 @@ Value = dict[str, Any]  # {"value": str, "language": str | None}
 
 
 @dataclass
+class FileSpec:
+    path: str
+    name: str | None = None
+    description: str | None = None
+
+
+@dataclass
 class Record:
     index: int
     id: str | None
     metadata: dict[str, list[Value]]
-    files: list[str]
+    files: list[FileSpec]
     collection: str | None
     warnings: list[str] = field(default_factory=list)
 
     @property
     def label(self) -> str:
         title = (self.metadata.get("dc.title") or [{}])[0].get("value")
-        name = self.id or (self.files[0] if self.files else None)
+        name = self.id or (self.files[0].path if self.files else None)
         parts = [f"#{self.index}"]
         if name:
             parts.append(str(name))
@@ -106,9 +116,10 @@ def normalise(raw: Any, index: int) -> Record:
             if values:
                 metadata.setdefault(name, []).extend(values)
     files_raw = raw.get("files", raw.get("file"))
-    files = [files_raw] if isinstance(files_raw, str) else list(files_raw or [])
-    if not all(isinstance(f, str) and f.strip() for f in files):
-        raise UsageError(f"record #{index}: 'file' must be a path or a list of paths")
+    entries = (
+        [files_raw] if isinstance(files_raw, (str, dict)) else list(files_raw or [])
+    )
+    files = [_file_spec(f, index) for f in entries]
     collection = raw.get("collection")
     if collection is not None and not isinstance(collection, str):
         raise UsageError(
@@ -119,9 +130,43 @@ def normalise(raw: Any, index: int) -> Record:
         index=index,
         id=str(rid) if rid is not None else None,
         metadata=metadata,
-        files=[f.strip() for f in files],
+        files=files,
         collection=collection.strip() if collection else None,
         warnings=warnings,
+    )
+
+
+def _file_spec(entry: Any, index: int) -> FileSpec:
+    """A file entry: a path, or ``{"path", "name", "description"}``."""
+    bad = UsageError(
+        f"record #{index}: each file must be a path or an object with 'path'"
+        " (and optional 'name', 'description')"
+    )
+    if isinstance(entry, str):
+        if not entry.strip():
+            raise bad
+        return FileSpec(entry.strip())
+    if not isinstance(entry, dict):
+        raise bad
+    unknown = set(entry) - {"path", "name", "description"}
+    if unknown:
+        raise UsageError(
+            f"record #{index}: unknown file key(s): {', '.join(sorted(unknown))}"
+        )
+    path, name, desc = entry.get("path"), entry.get("name"), entry.get("description")
+    if not isinstance(path, str) or not path.strip():
+        raise bad
+    for key, val in (("name", name), ("description", desc)):
+        if val is not None and (not isinstance(val, str) or not val.strip()):
+            raise UsageError(f"record #{index}: file '{key}' must be a non-empty text")
+    if name is not None and ("/" in name or "\\" in name):
+        raise UsageError(
+            f"record #{index}: file name {name!r} must not contain a slash"
+        )
+    return FileSpec(
+        path.strip(),
+        name.strip() if name else None,
+        desc.strip() if desc else None,
     )
 
 

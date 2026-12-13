@@ -299,3 +299,190 @@ def test_unknown_collection_name_is_a_record_error(fake, client, workdir):
     summary, messages, _ = run(client, workdir, [record(collection="Artykuy")])
     assert summary.counts == {"invalid": 1}
     assert any("no collection named 'Artykuy'" in m for _, m in messages)
+
+
+# --- file entries with a name and a description -----------------------------
+
+
+def test_file_entries_parse(tmp_path):
+    p = tmp_path / "r.json"
+    p.write_text(
+        json.dumps(
+            [
+                {
+                    "dc.title": "A",
+                    "files": [
+                        " paper.pdf ",
+                        {
+                            "path": "other.pdf",
+                            "name": " Supplement.pdf ",
+                            "description": " Data ",
+                        },
+                        {"path": "third.pdf"},
+                    ],
+                },
+                {"dc.title": "B", "file": {"path": "x.pdf", "name": "y.pdf"}},
+            ]
+        )
+    )
+    a, b = load_records(p)
+    assert [(f.path, f.name, f.description) for f in a.files] == [
+        ("paper.pdf", None, None),
+        ("other.pdf", "Supplement.pdf", "Data"),
+        ("third.pdf", None, None),
+    ]
+    assert [(f.path, f.name) for f in b.files] == [("x.pdf", "y.pdf")]
+
+
+@pytest.mark.parametrize(
+    "entry, message",
+    [
+        ({"path": "a.pdf", "title": "x"}, "unknown file key(s): title"),
+        ({"name": "a.pdf"}, "object with 'path'"),
+        ({"path": "  "}, "object with 'path'"),
+        ("", "object with 'path'"),
+        (3, "object with 'path'"),
+        ({"path": "a.pdf", "name": ""}, "file 'name' must be a non-empty text"),
+        ({"path": "a.pdf", "description": " "}, "'description' must be a non-empty"),
+        ({"path": "a.pdf", "description": 5}, "'description' must be a non-empty"),
+        ({"path": "a.pdf", "name": "dir/a.pdf"}, "must not contain a slash"),
+        ({"path": "a.pdf", "name": "dir\\a.pdf"}, "must not contain a slash"),
+    ],
+)
+def test_bad_file_entries(tmp_path, entry, message):
+    p = tmp_path / "r.json"
+    p.write_text(json.dumps([{"dc.title": "A", "files": [entry]}]))
+    with pytest.raises(UsageError, match="record #1") as exc:
+        load_records(p)
+    assert message in str(exc.value)
+
+
+def test_name_and_description_uploaded(fake, client, workdir):
+    (workdir / "pdf" / "data.bin").write_bytes(b"col1,col2\n")
+    rec = record(
+        file=None,
+        files=[
+            {"path": "paper.pdf", "name": "Kowalski 2024.pdf", "description": "Text"},
+            {"path": "data.bin", "name": "data.csv", "description": "Raw data"},
+        ],
+    )
+    del rec["file"]
+    summary, messages, log = run(client, workdir, [rec], deposit=False)
+    assert summary.counts == {"workspace": 1}, messages
+    (ws,) = fake.ws.values()
+    upload = ws["sections"]["upload"]
+    names = [f["metadata"]["dc.title"][0]["value"] for f in upload["files"]]
+    assert names == ["Kowalski 2024.pdf", "data.csv"]
+    # The mimetype comes from the name in DSpace, not from the local file.
+    assert [f["mimetype"] for f in upload["files"]] == ["application/pdf", "text/csv"]
+    assert [f["metadata"]["dc.description"] for f in upload["files"]] == [
+        [{"value": "Text"}],
+        [{"value": "Raw data"}],
+    ]
+    assert upload["primary"] == upload["files"][0]["uuid"]
+    assert fake.upload_patches == [
+        {
+            "op": "add",
+            "path": "/sections/upload/files/0/metadata/dc.description",
+            "value": [{"value": "Text"}],
+        },
+        {
+            "op": "add",
+            "path": "/sections/upload/files/1/metadata/dc.description",
+            "value": [{"value": "Raw data"}],
+        },
+        {
+            "op": "add",
+            "path": "/sections/upload/primary",
+            "value": upload["files"][0]["uuid"],
+        },
+    ]
+    (entry,) = log.state.values()
+    assert entry["files"] == ["Kowalski 2024.pdf", "data.csv"]
+    assert any("uploading Kowalski 2024.pdf" in m for _, m in messages)
+
+
+def test_rerun_does_not_patch_files_again(fake, client, workdir):
+    rec = record(
+        file=[
+            {"path": "paper.pdf", "description": "Text"},
+            {"path": "other.pdf"},
+        ]
+    )
+    run(client, workdir, [rec], deposit=False)
+    n = len(fake.upload_patches)
+    log = ImportLog(workdir / "log.jsonl")
+    key = next(iter(log.state))
+    log.write({**log.state[key], "status": "failed"})
+    summary, messages, _ = run(
+        client, workdir, [rec], log=ImportLog(workdir / "log.jsonl")
+    )
+    assert summary.counts == {"deposited": 1}, messages
+    # Description and primary file already in place: nothing more to send.
+    assert len(fake.upload_patches) == n
+
+
+def test_single_file_no_primary_op(fake, client, workdir):
+    summary, messages, _ = run(
+        client,
+        workdir,
+        [record(file={"path": "paper.pdf", "description": "Full text"})],
+    )
+    assert summary.counts == {"deposited": 1}, messages
+    assert [op["path"] for op in fake.upload_patches] == [
+        "/sections/upload/files/0/metadata/dc.description"
+    ]
+
+
+def test_plain_paths_send_no_upload_patch(fake, client, workdir):
+    summary, messages, _ = run(
+        client, workdir, [record(file=["paper.pdf"])], deposit=False
+    )
+    assert summary.counts == {"workspace": 1}, messages
+    (ws,) = fake.ws.values()
+    (f,) = ws["sections"]["upload"]["files"]
+    assert f["metadata"]["dc.title"] == [{"value": "paper.pdf"}]
+    assert f["mimetype"] == "application/pdf"
+    assert fake.upload_patches == []
+
+
+def test_duplicate_file_names_are_an_error(fake, client, workdir):
+    rec = record(
+        file=["paper.pdf", {"path": "other.pdf", "name": "paper.pdf"}],
+    )
+    summary, messages, _ = run(
+        client, workdir, [rec], dry_run=True, log=ImportLog(None)
+    )
+    assert summary.counts == {"invalid": 1}
+    assert any(
+        lv == "error" and "two files with the same name: paper.pdf" in m
+        for lv, m in messages
+    )
+
+
+def test_dry_run_lists_names(fake, client, workdir):
+    rec = record(file=[{"path": "paper.pdf", "name": "Article.pdf"}, "other.pdf"])
+    summary, messages, _ = run(
+        client, workdir, [rec], dry_run=True, log=ImportLog(None)
+    )
+    assert summary.counts == {"valid": 1}, messages
+    (ok,) = [m for lv, m in messages if lv == "ok"]
+    assert "Article.pdf (" in ok and "other.pdf (" in ok
+    assert "paper.pdf" not in ok
+
+
+def test_same_content_under_two_names(fake, client, workdir):
+    rec = record(
+        file=[
+            {"path": "paper.pdf", "name": "a.pdf", "description": "First"},
+            {"path": "paper.pdf", "name": "b.pdf", "description": "Second"},
+        ]
+    )
+    summary, messages, _ = run(client, workdir, [rec], deposit=False)
+    assert summary.counts == {"workspace": 1}, messages
+    (ws,) = fake.ws.values()
+    files = ws["sections"]["upload"]["files"]
+    assert [
+        (f["metadata"]["dc.title"][0]["value"], f["metadata"]["dc.description"])
+        for f in files
+    ] == [("a.pdf", [{"value": "First"}]), ("b.pdf", [{"value": "Second"}])]

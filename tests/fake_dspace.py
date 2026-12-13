@@ -222,6 +222,8 @@ class FakeDSpace:
         }
         self.site_admin = True
         self.site_patches: list[list[dict[str, Any]]] = []
+        # PATCH operations on workspace items' upload sections.
+        self.upload_patches: list[dict[str, Any]] = []
 
     # --- plumbing -----------------------------------------------------------
 
@@ -678,6 +680,11 @@ class FakeDSpace:
             if sec == "license" and parts[2:] == ["granted"]:
                 ws["sections"]["license"]["granted"] = op["value"] in (True, "true")
                 continue
+            if sec == "upload":
+                err = self._patch_upload(ws["sections"]["upload"], op, parts[2:])
+                if err:
+                    return self._resp(422, {"message": err})
+                continue
             fname = parts[2]
             section = ws["sections"].get(sec)
             known = {
@@ -700,6 +707,30 @@ class FakeDSpace:
                 self.items[ws["item"]]["metadata"][fname] = section[fname]
         return self._resp(200, self._ws_json(ws))
 
+    def _patch_upload(
+        self, upload: dict[str, Any], op: dict[str, Any], rest: list[str]
+    ) -> str | None:
+        """The upload section: a file's dc.description, the primary bitstream."""
+        self.upload_patches.append(op)
+        if op["op"] != "add":
+            return f"unsupported op {op['op']} on {op['path']}"
+        if rest == ["primary"]:
+            if op["value"] not in {f["uuid"] for f in upload["files"]}:
+                return f"no uploaded file {op['value']}"
+            upload["primary"] = op["value"]
+            return None
+        if (
+            len(rest) == 4
+            and rest[0] == "files"
+            and rest[1].isdigit()
+            and rest[2] == "metadata"
+            and int(rest[1]) < len(upload["files"])
+        ):
+            assert isinstance(op["value"], list)
+            upload["files"][int(rest[1])]["metadata"][rest[3]] = op["value"]
+            return None
+        return f"Unprocessable: {op['path']}"
+
     def _upload(self, ws: dict[str, Any], request: httpx.Request) -> httpx.Response:
         if self.fail_upload:
             self.fail_upload -= 1
@@ -707,6 +738,7 @@ class FakeDSpace:
         body = request.content
         assert b'name="file"' in body
         m = re.search(rb'filename="([^"]+)"', body)
+        ctype = re.search(rb"Content-Type: ([^\r\n]+)", body)
         content = body.split(b"\r\n\r\n", 1)[1].rsplit(b"\r\n--", 1)[0]
         import hashlib
 
@@ -715,6 +747,7 @@ class FakeDSpace:
                 "uuid": str(uuidlib.uuid4()),
                 "metadata": {"dc.title": [{"value": m.group(1).decode()}]},
                 "sizeBytes": len(content),
+                "mimetype": ctype.group(1).decode() if ctype else None,
                 "checkSum": {
                     "checkSumAlgorithm": "MD5",
                     "value": hashlib.md5(content).hexdigest(),
